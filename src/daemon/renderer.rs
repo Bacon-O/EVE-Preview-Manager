@@ -12,7 +12,7 @@ use x11rb::protocol::damage::{
     ConnectionExt as DamageExt, Damage, ReportLevel as DamageReportLevel,
 };
 use x11rb::protocol::render::{
-    ConnectionExt as RenderExt, CreatePictureAux, Pictformat, PictOp, Picture, Transform,
+    ConnectionExt as RenderExt, CreatePictureAux, PictOp, Pictformat, Picture, Repeat, Transform,
 };
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
@@ -237,7 +237,12 @@ impl<'a> ThumbnailRenderer<'a> {
             .context("Failed to generate ID for source picture")?;
 
         ctx.conn
-            .render_create_picture(src_picture, src, src_format, &CreatePictureAux::new())
+            .render_create_picture(
+                src_picture,
+                src,
+                src_format,
+                &CreatePictureAux::new().repeat(Repeat::PAD),
+            )
             .context(format!(
                 "Failed to create source picture for '{}'",
                 character_name
@@ -463,8 +468,13 @@ impl<'a> ThumbnailRenderer<'a> {
     /// Returns an error if X11 composite operations fail.
     pub fn capture(&self, character_name: &str, dimensions: Dimensions) -> Result<bool> {
         // Query attributes to check map state
+        // Pipeline independent queries together to avoid a server round-trip per query.
         let attr_cookie = self.conn.get_window_attributes(self.src)?;
+        let geom_cookie = self.conn.get_geometry(self.src)?;
+        let dst_geom_cookie = self.conn.get_geometry(self.window)?;
         let attrs = attr_cookie.reply()?;
+        let geom = geom_cookie.reply()?;
+        let dst_geom = dst_geom_cookie.reply()?;
 
         // SAFETY: Check map state to prevent crashing KWin/Xwayland.
         // Attempting to composite from an unmapped window (even with valid size)
@@ -484,8 +494,6 @@ impl<'a> ThumbnailRenderer<'a> {
         // Steam/Proton windows race between events and actual state, leading to
         // invalid reads if we trust the cache. Always ask the server.
         // Query source window geometry fresh
-        let geom_cookie = self.conn.get_geometry(self.src)?;
-        let geom = geom_cookie.reply()?;
         let src_width = geom.width;
         let src_height = geom.height;
 
@@ -495,8 +503,6 @@ impl<'a> ThumbnailRenderer<'a> {
         // composite/transform using the stale requested size, the extra rows/cols the
         // window actually has are never written -> the "black band" at the bottom.
         // Always size the composite region and the transform to the real window.
-        let dst_geom_cookie = self.conn.get_geometry(self.window)?;
-        let dst_geom = dst_geom_cookie.reply()?;
         let dst_width = dst_geom.width;
         let dst_height = dst_geom.height;
 
@@ -532,15 +538,15 @@ impl<'a> ThumbnailRenderer<'a> {
 
         // Choose the compositing strategy.
         //
-        // "software" (DEFAULT): fetch the source pixels, box-average downscale them
+        // "software": fetch the source pixels, box-average downscale them
         //   to the exact thumbnail size in Rust, upload to a 32-bit pixmap and blit
         //   it 1:1 onto the window. Every destination pixel is computed explicitly,
         //   so the whole thumbnail is always filled - there is no XRender
         //   RenderTransform / RenderComposite region interaction, which is what left
         //   the ~22px black band at the bottom in the Cinnamon/windowed-EVE setup.
         //
-        // "render": the legacy XRender RenderTransform + RenderComposite path. Kept
-        //   as the default because it keeps frame capture on the X server/GPU.
+        // "render" (DEFAULT): scale on the X server/GPU. PAD repeats edge pixels
+        //   when bilinear filtering samples beyond the source bounds.
         let composite_mode = std::env::var("EPM_COMPOSITE")
             .unwrap_or_else(|_| "render".to_string())
             .to_lowercase();
