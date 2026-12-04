@@ -2,14 +2,17 @@
 //!
 //! Handles low-level X11 window creation, rendering, and resource management.
 
+use std::borrow::Cow;
+
 use anyhow::{Context, Result};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use x11rb::connection::Connection;
+use x11rb::image::{BitsPerPixel, Image, ImageOrder, ScanlinePad};
 use x11rb::protocol::damage::{
     ConnectionExt as DamageExt, Damage, ReportLevel as DamageReportLevel,
 };
 use x11rb::protocol::render::{
-    ConnectionExt as RenderExt, CreatePictureAux, PictOp, Picture, Transform,
+    ConnectionExt as RenderExt, CreatePictureAux, Pictformat, PictOp, Picture, Transform,
 };
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
@@ -46,6 +49,8 @@ pub struct ThumbnailRenderer<'a> {
     // === X11 Render Resources (private, owned resources) ===
     src_picture: Picture,
     dst_picture: Picture,
+    /// ARGB (32-bit) picture format, used to build the software-downscaled source pixmap.
+    argb_format: Pictformat,
 
     // === Overlay Renderer (handles text, border, pixmap) ===
     overlay: OverlayRenderer<'a>,
@@ -415,6 +420,7 @@ impl<'a> ThumbnailRenderer<'a> {
             // X11 Render Resources
             src_picture,
             dst_picture,
+            argb_format: ctx.formats.argb,
 
             // Overlay
             overlay,
@@ -476,6 +482,17 @@ impl<'a> ThumbnailRenderer<'a> {
         let src_width = geom.width;
         let src_height = geom.height;
 
+        // Query the *actual* thumbnail window geometry from the server. The WM
+        // (e.g. Cinnamon tiling) can resize our window away from the requested
+        // `dimensions`, and the dst picture is attached to the live window. If we
+        // composite/transform using the stale requested size, the extra rows/cols the
+        // window actually has are never written -> the "black band" at the bottom.
+        // Always size the composite region and the transform to the real window.
+        let dst_geom_cookie = self.conn.get_geometry(self.window)?;
+        let dst_geom = dst_geom_cookie.reply()?;
+        let dst_width = dst_geom.width;
+        let dst_height = dst_geom.height;
+
         // Debug logging for capture issues
         tracing::trace!(
             character = character_name,
@@ -496,36 +513,402 @@ impl<'a> ThumbnailRenderer<'a> {
             );
             return Ok(());
         }
+        if dst_width <= 1 || dst_height <= 1 {
+            tracing::trace!(
+                character = character_name,
+                width = dst_width,
+                height = dst_height,
+                "Thumbnail window not yet sized; skipping capture"
+            );
+            return Ok(());
+        }
 
-        let transform = Transform {
-            matrix11: to_fixed(src_width as f32 / dimensions.width as f32),
-            matrix22: to_fixed(src_height as f32 / dimensions.height as f32),
-            matrix33: to_fixed(1.0),
-            ..Default::default()
-        };
+        // Choose the compositing strategy.
+        //
+        // "software" (DEFAULT): fetch the source pixels, box-average downscale them
+        //   to the exact thumbnail size in Rust, upload to a 32-bit pixmap and blit
+        //   it 1:1 onto the window. Every destination pixel is computed explicitly,
+        //   so the whole thumbnail is always filled - there is no XRender
+        //   RenderTransform / RenderComposite region interaction, which is what left
+        //   the ~22px black band at the bottom in the Cinnamon/windowed-EVE setup.
+        //
+        // "render": the legacy XRender RenderTransform + RenderComposite path. Kept
+        //   only for side-by-side comparison / bisection.
+        let composite_mode = std::env::var("EPM_COMPOSITE")
+            .unwrap_or_else(|_| "software".to_string())
+            .to_lowercase();
+
+        if composite_mode == "render" {
+            // Legacy transform-based path (known to leave a black band in some setups).
+            let transform = Transform {
+                matrix11: to_fixed(src_width.max(1) as f32 / dst_width.max(1) as f32),
+                matrix22: to_fixed(src_height.max(1) as f32 / dst_height.max(1) as f32),
+                matrix33: to_fixed(1.0),
+                ..Default::default()
+            };
+            self.conn
+                .render_set_picture_transform(self.src_picture, transform)
+                .context(format!("Failed to set transform for '{}'", character_name))?;
+            self.conn
+                .render_composite(
+                    PictOp::SRC,
+                    self.src_picture,
+                    0u32,
+                    self.dst_picture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    dst_width,
+                    dst_height,
+                )
+                .context(format!(
+                    "Failed to composite source window for '{}'",
+                    character_name
+                ))?;
+        } else {
+            self.capture_software(character_name, src_width, src_height, dst_width, dst_height)
+                .context(format!(
+                    "Failed to software-composite source for '{}'",
+                    character_name
+                ))?;
+        }
+
+        // Optional diagnostic for the Cinnamon/mutter windowed-mode black-strip issue.
+        // Enable with EPM_DEBUG_PIXELS=1. Logs capture geometry and pixel-probes the
+        // bottom strip of both the source (EVE) window and the thumbnail so the black
+        // bar can be localised to either the captured source or the composited output.
+        self.debug_capture(character_name, dimensions, src_width, src_height);
+
+        Ok(())
+    }
+
+    /// Compositing strategy: fetch the source window pixels, downscale them in Rust to
+    /// the exact thumbnail size, and blit the result 1:1 onto the thumbnail window.
+    ///
+    /// Unlike the XRender transform path, this computes every destination pixel
+    /// explicitly, so the entire thumbnail is always filled (no black band).
+    fn capture_software(
+        &self,
+        character_name: &str,
+        src_width: u16,
+        src_height: u16,
+        dst_width: u16,
+        dst_height: u16,
+    ) -> Result<()> {
+        // 1. Fetch the full source window contents and normalise it to a uniform
+        //    little-endian BGRA32 buffer. `Image::get` + `convert` handle the X11
+        //    scanline padding, byte order, and 24/32-bit depth for us, so the buffer
+        //    we downscale is exactly `src_w * src_h * 4` bytes with byte 0=blue,
+        //    1=green, 2=red. (Hand-parsing the raw GetImage data without the padding
+        //    stride is what produced the smeared / "repeated" output.)
+        let (src, _visual) = Image::get(&self.conn, self.src, 0, 0, src_width, src_height)
+            .context(format!("Failed to fetch source image for '{}'", character_name))?;
+        let src = src.convert(ScanlinePad::Pad32, BitsPerPixel::B32, ImageOrder::LsbFirst);
+
+        // 2. Box-average downscale to the exact destination size (opaque BGRA).
+        let data = downscale_bgra(
+            src.data(),
+            src.width() as u32,
+            src.height() as u32,
+            dst_width as u32,
+            dst_height as u32,
+        );
+
+        // 3. Upload the result to a 32-bit pixmap. `Image::put` handles the server's
+        //    scanline padding and byte order for the upload, so no manual left_pad math.
+        let pixmap = self
+            .conn
+            .generate_id()
+            .context("Failed to generate pixmap ID")?;
         self.conn
-            .render_set_picture_transform(self.src_picture, transform)
-            .context(format!("Failed to set transform for '{}'", character_name))?;
+            .create_pixmap(x11::ARGB_DEPTH, pixmap, self.root, dst_width, dst_height)
+            .context(format!("Failed to create software pixmap for '{}'", character_name))?;
+
+        let gc = self
+            .conn
+            .generate_id()
+            .context("Failed to generate GC ID")?;
         self.conn
-            .render_composite(
-                PictOp::SRC,
-                self.src_picture,
-                0u32,
-                self.dst_picture,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                dimensions.width,
-                dimensions.height,
-            )
+            .create_gc(gc, pixmap, &CreateGCAux::new())
+            .context(format!("Failed to create GC for '{}'", character_name))?;
+
+        let dst_image = Image::new(
+            dst_width,
+            dst_height,
+            ScanlinePad::Pad32,
+            x11::ARGB_DEPTH,
+            BitsPerPixel::B32,
+            ImageOrder::LsbFirst,
+            Cow::Owned(data),
+        )
+        .context(format!("Invalid software image size for '{}'", character_name))?;
+        dst_image
+            .put(&self.conn, pixmap, gc, 0, 0)
             .context(format!(
-                "Failed to composite source window for '{}'",
+                "Failed to upload software image for '{}'",
                 character_name
             ))?;
+        self.conn.free_gc(gc)?;
+
+        // 4. Blit the pixmap 1:1 onto the thumbnail window, then release the transient
+        //    resources. The blit itself is a plain opaque copy, so the whole window is
+        //    covered regardless of any source/destination size or transform.
+        let picture = self
+            .conn
+            .generate_id()
+            .context("Failed to generate picture ID")?;
+        self.conn
+            .render_create_picture(picture, pixmap, self.argb_format, &CreatePictureAux::new())
+            .context(format!(
+                "Failed to create software picture for '{}'",
+                character_name
+            ))?;
+
+        let composite_result = self.conn.render_composite(
+            PictOp::SRC,
+            picture,
+            0u32,
+            self.dst_picture,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            dst_width,
+            dst_height,
+        );
+        let _ = self.conn.render_free_picture(picture);
+        let _ = self.conn.free_pixmap(pixmap);
+        composite_result.context(format!(
+            "Failed to blit software image for '{}'",
+            character_name
+        ))?;
+
+        self.conn.flush()?;
         Ok(())
+    }
+
+    /// Diagnostic: sample a drawable strip and report how much of it is (near-)black.
+    /// Used only when `EPM_DEBUG_PIXELS` is enabled (see `debug_capture`).
+    fn probe_strip(
+        &self,
+        drawable: Window,
+        label: &str,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+    ) {
+        let img = match self
+            .conn
+            .get_image(ImageFormat::Z_PIXMAP, drawable, x, y, width, height, u32::MAX)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
+            Some(img) => img,
+            None => {
+                warn!(drawable, %label, "EPM_DEBUG: strip probe failed");
+                return;
+            }
+        };
+        let data = img.data;
+        let n = data.len() / 4;
+        let mut black = 0usize;
+        let mut near = 0usize;
+        let mut max_ch = 0u8;
+        for p in 0..n {
+            let o = p * 4;
+            let m = data[o].max(data[o + 1]).max(data[o + 2]);
+            max_ch = max_ch.max(m);
+            if m == 0 {
+                black += 1;
+            } else if m < 16 {
+                near += 1;
+            }
+        }
+        let total = n.max(1);
+        let nonblack = n.saturating_sub(black).saturating_sub(near);
+        info!(
+            drawable,
+            %label,
+            x,
+            y,
+            width,
+            height,
+            pixels = n,
+            black,
+            near,
+            nonblack,
+            max_channel = max_ch,
+            black_frac = format!("{:.3}", black as f64 / total as f64),
+            "EPM_DEBUG: strip probe"
+        );
+    }
+
+    /// Diagnostic: emit a compact bottom-to-top brightness profile of a 1px column so the
+    /// exact height of any black band can be read directly (`B` = black row, `C` = content
+    /// row). Used only when `EPM_DEBUG_PIXELS` is enabled.
+    fn probe_profile(&self, drawable: Window, label: &str, x: i16, height: u16) {
+        let win_h = match self
+            .conn
+            .get_geometry(drawable)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
+            Some(g) => g.height as i16,
+            None => return,
+        };
+        let y = win_h - height as i16;
+        if y < 0 {
+            return;
+        }
+        let img = match self
+            .conn
+            .get_image(ImageFormat::Z_PIXMAP, drawable, x, y, 1, height, u32::MAX)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
+            Some(img) => img,
+            None => {
+                warn!(%label, "EPM_DEBUG: profile probe failed");
+                return;
+            }
+        };
+        let data = img.data;
+        let n = data.len() / 4;
+        let mut profile = String::with_capacity(n);
+        let mut black_count = 0usize;
+        for p in (0..n).rev() {
+            let o = p * 4;
+            let m = data[o].max(data[o + 1]).max(data[o + 2]);
+            if m < 8 {
+                profile.push('B');
+                black_count += 1;
+            } else {
+                profile.push('C');
+            }
+        }
+        info!(
+            %label,
+            x,
+            height,
+            black_px = black_count,
+            profile = %profile,
+            "EPM_DEBUG: bottom profile (bottom->top; B=black, C=content)"
+        );
+    }
+
+    /// Diagnostic: log capture geometry + source child window tree, then pixel-probe the
+    /// bottom strip of the source (EVE) window and the thumbnail. Gated by
+    /// `EPM_DEBUG_PIXELS`. Localises the Cinnamon/mutter windowed black bar to the
+    /// captured source vs the composited thumbnail.
+    fn debug_capture(
+        &self,
+        character_name: &str,
+        dimensions: Dimensions,
+        src_width: u16,
+        src_height: u16,
+    ) {
+        let enabled = std::env::var_os("EPM_DEBUG_PIXELS")
+            .map(|v| {
+                let s = v.to_string_lossy().to_lowercase();
+                !(s.is_empty() || s == "0" || s == "false" || s == "no")
+            })
+            .unwrap_or(false);
+        if !enabled {
+            return;
+        }
+
+        let src_geom = self.conn.get_geometry(self.src).ok().and_then(|c| c.reply().ok());
+        let src_geom = match src_geom {
+            Some(g) => g,
+            None => {
+                warn!(%character_name, "EPM_DEBUG: src geometry failed");
+                return;
+            }
+        };
+
+        let mut child_info: Vec<(u32, i16, i16, u16, u16)> = Vec::new();
+        if let Some(cookie) = self.conn.query_tree(self.src).ok() {
+            if let Some(q) = cookie.reply().ok() {
+                for &w in &q.children {
+                    let geo = self
+                        .conn
+                        .get_geometry(w)
+                        .ok()
+                        .and_then(|c| c.reply().ok());
+                    if let Some(g) = geo {
+                        child_info.push((w, g.x, g.y, g.width, g.height));
+                    }
+                }
+            }
+        }
+
+        let scale_x = src_width as f64 / dimensions.width.max(1) as f64;
+        let scale_y = src_height as f64 / dimensions.height.max(1) as f64;
+        let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        info!(
+            %character_name,
+            session = %session,
+            desktop = %desktop,
+            src = self.src,
+            parent = ?self.parent,
+            src_x = src_geom.x,
+            src_y = src_geom.y,
+            src_w = src_width,
+            src_h = src_height,
+            src_depth = src_geom.depth,
+            dst_w = dimensions.width,
+            dst_h = dimensions.height,
+            scale_x,
+            scale_y,
+            child_count = child_info.len(),
+            children = ?child_info,
+            "EPM_DEBUG: capture geometry"
+        );
+
+        // Bottom strip of the source (EVE) window.
+        let probe_h = src_height.min(16).max(1);
+        let src_y = (src_height as i16 - probe_h as i16).max(0);
+        self.probe_strip(self.src, "src-bottom", 0, src_y, src_width, probe_h);
+
+        // Bottom strip of the thumbnail (destination) window.
+        let dprobe_h = dimensions.height.min(16).max(1);
+        let dsrc_y = (dimensions.height as i16 - dprobe_h as i16).max(0);
+        self.probe_strip(self.window, "dst-bottom", 0, dsrc_y, dimensions.width, dprobe_h);
+
+        // Mid strip of the thumbnail as a non-black reference.
+        let mid_h = dimensions.height.min(8).max(1);
+        let mid_y = (dimensions.height / 2).saturating_sub(mid_h / 2);
+        self.probe_strip(self.window, "dst-mid", 0, mid_y as i16, dimensions.width, mid_h);
+
+        // Exact bottom-to-top brightness profile of the thumbnail, so the black band height
+        // is unambiguous (B=black, C=content). Sampled at centre-x and one quarter-x.
+        let cw = dimensions.width.max(1) as i16;
+        self.probe_profile(self.window, "dst-profile-center", cw / 2, 64);
+        self.probe_profile(self.window, "dst-profile-q1", cw / 4, 64);
+
+        // Window vs configured size check: if the thumbnail window were larger than the
+        // configured dimensions, the composite would only cover a sub-region and leave a
+        // black band. Diagnosis confirmed window == configured (no mismatch), so the band
+        // was a transform/sampling issue (fixed by the dst/src scale set in capture()).
+        if let Some(wg) = self.conn.get_geometry(self.window).ok().and_then(|c| c.reply().ok()) {
+            info!(
+                %character_name,
+                window_w = wg.width,
+                window_h = wg.height,
+                configured_w = dimensions.width,
+                configured_h = dimensions.height,
+                src_w = src_width,
+                src_h = src_height,
+                "EPM_DEBUG: window vs configured vs source size"
+            );
+        }
     }
 
     /// Fills the thumbnail with a static solid color.
@@ -742,6 +1125,61 @@ impl<'a> ThumbnailRenderer<'a> {
             .context("Failed to flush X11 connection after resize")?;
         Ok(())
     }
+}
+
+/// Box-average downscale of a little-endian BGRA32 buffer (byte 0 = blue, 1 = green,
+/// 2 = red, 3 = alpha), tightly packed at `src_w * 4` bytes per row, into an opaque BGRA
+/// buffer of exactly `dst_w` x `dst_h`. This is the transform-free scaling used by
+/// [`ThumbnailRenderer::capture_software`]: every destination pixel is the average of
+/// its source block, so the whole thumbnail is guaranteed to be filled with no
+/// RenderTransform / composite-region edge effects.
+fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let src_w = src_w as usize;
+    let src_h = src_h as usize;
+    let dst_w = dst_w as usize;
+    let dst_h = dst_h as usize;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    // Uniform 4-bytes-per-pixel layout (B32/Pad32), so the row stride is exactly src_w * 4.
+    let src_stride = src_w * 4;
+    let dst_stride = dst_w * 4;
+    let mut out = vec![0u8; dst_h * dst_stride];
+
+    for dy in 0..dst_h {
+        // Source-row range this destination row covers (guaranteed non-empty & in-bounds).
+        let y0 = dy * src_h / dst_h;
+        let y1 = ((dy + 1) * src_h / dst_h).max(y0 + 1);
+        for dx in 0..dst_w {
+            // Source-column range this destination pixel covers.
+            let x0 = dx * src_w / dst_w;
+            let x1 = ((dx + 1) * src_w / dst_w).max(x0 + 1);
+
+            let mut b = 0u64;
+            let mut g = 0u64;
+            let mut r = 0u64;
+            let mut n = 0u64;
+            for py in y0..y1 {
+                let row = &src[py * src_stride..(py * src_stride) + src_w * 4];
+                for px in x0..x1 {
+                    let i = px * 4;
+                    b += row[i] as u64;
+                    g += row[i + 1] as u64;
+                    r += row[i + 2] as u64;
+                    n += 1;
+                }
+            }
+
+            let o = dy * dst_stride + dx * 4;
+            if n > 0 {
+                out[o] = (b / n) as u8;
+                out[o + 1] = (g / n) as u8;
+                out[o + 2] = (r / n) as u8;
+                out[o + 3] = 255; // opaque
+            }
+        }
+    }
+    out
 }
 
 impl Drop for ThumbnailRenderer<'_> {
