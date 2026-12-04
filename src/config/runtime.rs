@@ -24,6 +24,7 @@ pub struct DisplayConfig {
     pub hide_when_no_focus: bool,
     pub inactive_border_enabled: bool,
     pub show_logged_out_character_name: bool,
+    pub pixmap_render_path_enabled: bool,
 
     /// Map of EVE character name -> settings (overrides, aliases, etc).
     pub character_settings: HashMap<String, crate::common::types::CharacterSettings>,
@@ -206,6 +207,7 @@ impl DaemonConfig {
             text_color,
             hide_when_no_focus: self.profile.thumbnail_hide_not_focused,
             show_logged_out_character_name: self.profile.thumbnail_show_logged_out_character_name,
+            pixmap_render_path_enabled: self.profile.thumbnail_pixmap_render_path,
             inactive_border_enabled: self.profile.thumbnail_inactive_border,
             inactive_border_color,
             inactive_border_size: if self.profile.thumbnail_inactive_border {
@@ -348,6 +350,7 @@ mod tests {
                 thumbnail_hide_not_focused: hide_when_no_focus,
                 thumbnail_preserve_position_on_swap: false,
                 thumbnail_show_logged_out_character_name: false,
+                thumbnail_pixmap_render_path: false,
                 client_minimize_on_switch: false,
                 hotkey_input_device: None,
                 hotkey_logged_out_cycle: false,
@@ -374,6 +377,21 @@ mod tests {
             profile_hotkeys: HashMap::new(),
             runtime_hidden: false,
         }
+    }
+
+    #[test]
+    fn display_config_preserves_pixmap_render_path_setting() {
+        let mut profile = crate::config::profile::Profile::default();
+        profile.thumbnail_pixmap_render_path = true;
+        let config = DaemonConfig {
+            profile,
+            character_thumbnails: HashMap::new(),
+            custom_source_thumbnails: HashMap::new(),
+            profile_hotkeys: HashMap::new(),
+            runtime_hidden: false,
+        };
+
+        assert!(config.build_display_config().pixmap_render_path_enabled);
     }
 
     #[test]

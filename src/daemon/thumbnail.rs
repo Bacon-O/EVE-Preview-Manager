@@ -29,6 +29,14 @@ fn effective_character_name_from<'a>(
     }
 }
 
+fn pixmap_render_path_enabled_for(
+    enabled: bool,
+    source_kind: SourceKind,
+    live_character_name: &str,
+) -> bool {
+    enabled && (!matches!(source_kind, SourceKind::Eve) || !live_character_name.is_empty())
+}
+
 fn display_character_name_from<'a>(
     live_name: &'a str,
     remembered_name: Option<&'a str>,
@@ -446,6 +454,12 @@ impl<'a> Thumbnail<'a> {
                     // its current content and the next event will retry.
                     let character_name = self.effective_character_name().to_string();
                     let dimensions = self.dimensions;
+                    self.renderer
+                        .set_pixmap_render_path_enabled(pixmap_render_path_enabled_for(
+                            display_config.pixmap_render_path_enabled,
+                            self.source_kind,
+                            self.live_character_name(),
+                        ));
                     let _ = self.renderer.update(&character_name, dimensions)?;
                 }
                 crate::common::types::PreviewMode::Static { color } => {
@@ -533,7 +547,30 @@ impl<'a> Thumbnail<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{display_character_name_from, effective_character_name_from, preview_visible};
+    use super::{
+        SourceKind, display_character_name_from, effective_character_name_from,
+        pixmap_render_path_enabled_for, preview_visible,
+    };
+
+    #[test]
+    fn pixmap_path_uses_window_source_for_logged_out_eve_client() {
+        assert!(!pixmap_render_path_enabled_for(true, SourceKind::Eve, ""));
+    }
+
+    #[test]
+    fn pixmap_path_remains_enabled_for_logged_in_eve_and_custom_sources() {
+        assert!(pixmap_render_path_enabled_for(
+            true,
+            SourceKind::Eve,
+            "Character"
+        ));
+        assert!(pixmap_render_path_enabled_for(true, SourceKind::Custom, ""));
+        assert!(!pixmap_render_path_enabled_for(
+            false,
+            SourceKind::Eve,
+            "Character"
+        ));
+    }
 
     #[test]
     fn effective_name_prefers_live_character() {

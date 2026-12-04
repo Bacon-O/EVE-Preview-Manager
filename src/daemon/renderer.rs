@@ -61,7 +61,9 @@ pub struct ThumbnailRenderer<'a> {
     src_picture: Picture,
     src_format: Pictformat,
     render_filter: &'static str,
+    pixmap_render_path_enabled: bool,
     source_pixmap: Option<(Pixmap, u16, u16, String)>,
+    source_pixmap_stale: bool,
     composite_version_queried: bool,
     source_redirected: bool,
     dst_picture: Picture,
@@ -80,6 +82,13 @@ pub struct ThumbnailRenderer<'a> {
 impl<'a> ThumbnailRenderer<'a> {
     pub fn set_parent(&mut self, parent: Option<Window>) {
         self.parent = parent;
+    }
+
+    pub fn set_pixmap_render_path_enabled(&mut self, enabled: bool) {
+        if enabled && !self.pixmap_render_path_enabled {
+            self.source_pixmap_stale = true;
+        }
+        self.pixmap_render_path_enabled = enabled;
     }
 
     /// Create and configure the X11 window
@@ -457,7 +466,9 @@ impl<'a> ThumbnailRenderer<'a> {
             src_picture,
             src_format,
             render_filter,
+            pixmap_render_path_enabled: display_config.pixmap_render_path_enabled,
             source_pixmap: None,
+            source_pixmap_stale: false,
             composite_version_queried: false,
             source_redirected: false,
             dst_picture,
@@ -574,15 +585,20 @@ impl<'a> ThumbnailRenderer<'a> {
 
         // Choose the compositing strategy.
         //
-        // "render" (DEFAULT): scale the compositor's named source pixmap server-side.
+        // "render" (DEFAULT): scale the selected source picture server-side.
         // "software": read back and downscale source pixels on the CPU.
         let composite_mode = std::env::var("EPM_COMPOSITE")
             .unwrap_or_else(|_| "render".to_string())
             .to_lowercase();
 
         if composite_mode == "render" {
+            let default_source = if self.pixmap_render_path_enabled {
+                "pixmap"
+            } else {
+                "window"
+            };
             let render_source = std::env::var("EPM_RENDER_SOURCE")
-                .unwrap_or_else(|_| "pixmap".to_string())
+                .unwrap_or_else(|_| default_source.to_string())
                 .to_lowercase();
             match render_source.as_str() {
                 "window" => {}
@@ -647,14 +663,14 @@ impl<'a> ThumbnailRenderer<'a> {
         width: u16,
         height: u16,
     ) -> Result<()> {
-        if self
-            .source_pixmap
-            .as_ref()
-            .is_some_and(|(_, current_width, current_height, current_name)| {
-                *current_width == width
-                    && *current_height == height
-                    && current_name == character_name
-            })
+        if !self.source_pixmap_stale
+            && self.source_pixmap.as_ref().is_some_and(
+                |(_, current_width, current_height, current_name)| {
+                    *current_width == width
+                        && *current_height == height
+                        && current_name == character_name
+                },
+            )
         {
             return Ok(());
         }
@@ -753,12 +769,10 @@ impl<'a> ThumbnailRenderer<'a> {
                 "Failed to free previous source picture"
             );
         }
-        if let Some((previous_pixmap, _, _, _)) = self.source_pixmap.replace((
-            pixmap,
-            width,
-            height,
-            character_name.to_string(),
-        )) {
+        if let Some((previous_pixmap, _, _, _)) =
+            self.source_pixmap
+                .replace((pixmap, width, height, character_name.to_string()))
+        {
             if let Err(error) = self.conn.free_pixmap(previous_pixmap) {
                 error!(
                     pixmap = previous_pixmap,
@@ -767,6 +781,7 @@ impl<'a> ThumbnailRenderer<'a> {
                 );
             }
         }
+        self.source_pixmap_stale = false;
 
         Ok(())
     }
