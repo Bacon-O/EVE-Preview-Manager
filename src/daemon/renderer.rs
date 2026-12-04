@@ -8,11 +8,12 @@ use anyhow::{Context, Result};
 use tracing::{debug, error, info, warn};
 use x11rb::connection::Connection;
 use x11rb::image::{BitsPerPixel, Image, ImageOrder, ScanlinePad};
+use x11rb::protocol::composite::{ConnectionExt as CompositeExt, Redirect};
 use x11rb::protocol::damage::{
     ConnectionExt as DamageExt, Damage, ReportLevel as DamageReportLevel,
 };
 use x11rb::protocol::render::{
-    ConnectionExt as RenderExt, CreatePictureAux, PictOp, Pictformat, Picture, Transform,
+    ConnectionExt as RenderExt, CreatePictureAux, PictOp, Pictformat, Picture, Repeat, Transform,
 };
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
@@ -58,6 +59,11 @@ pub struct ThumbnailRenderer<'a> {
 
     // === X11 Render Resources (private, owned resources) ===
     src_picture: Picture,
+    src_format: Pictformat,
+    render_filter: &'static str,
+    source_pixmap: Option<(Pixmap, u16, u16)>,
+    composite_version_queried: bool,
+    source_redirected: bool,
     dst_picture: Picture,
     /// ARGB (32-bit) picture format, used to build the software-downscaled source pixmap.
     argb_format: Pictformat,
@@ -229,7 +235,7 @@ impl<'a> ThumbnailRenderer<'a> {
         src: Window,
         src_depth: u8,
         character_name: &str,
-    ) -> Result<(Picture, Picture)> {
+    ) -> Result<(Picture, Pictformat, &'static str, Picture)> {
         // Determine source format based on window depth
         let src_format = if src_depth == 32 {
             info!(character = %character_name, depth = src_depth, format = "ARGB32", "Using ARGB format for source window");
@@ -241,7 +247,7 @@ impl<'a> ThumbnailRenderer<'a> {
             ctx.formats.rgb
         };
 
-        // Source picture
+        // EVE's XWayland window can host its rendered surface in a child window.
         let src_picture = ctx
             .conn
             .generate_id()
@@ -252,19 +258,32 @@ impl<'a> ThumbnailRenderer<'a> {
                 src_picture,
                 src,
                 src_format,
-                &CreatePictureAux::new(),
+                &CreatePictureAux::new()
+                    .repeat(Repeat::PAD)
+                    .subwindowmode(SubwindowMode::INCLUDE_INFERIORS),
             )
             .context(format!(
                 "Failed to create source picture for '{}'",
                 character_name
             ))?;
 
-        // Apply bilinear filter for smoother downscaling (better text readability)
+        // Nearest avoids edge interpolation while testing the XRender path on Cinnamon.
+        let render_filter = std::env::var("EPM_RENDER_FILTER")
+            .unwrap_or_else(|_| "bilinear".to_string())
+            .to_lowercase();
+        let render_filter = match render_filter.as_str() {
+            "bilinear" => "bilinear",
+            "nearest" => "nearest",
+            other => anyhow::bail!(
+                "Unsupported EPM_RENDER_FILTER '{}'; expected 'bilinear' or 'nearest'",
+                other
+            ),
+        };
         ctx.conn
-            .render_set_picture_filter(src_picture, "bilinear".as_bytes(), &[])
+            .render_set_picture_filter(src_picture, render_filter.as_bytes(), &[])
             .context(format!(
-                "Failed to set bilinear filter for '{}'",
-                character_name
+                "Failed to set {} filter for '{}'",
+                render_filter, character_name
             ))?;
 
         // Destination picture
@@ -284,7 +303,7 @@ impl<'a> ThumbnailRenderer<'a> {
                 character_name
             ))?;
 
-        Ok((src_picture, dst_picture))
+        Ok((src_picture, src_format, render_filter, dst_picture))
     }
 
     /// Create damage tracking for source window
@@ -379,7 +398,7 @@ impl<'a> ThumbnailRenderer<'a> {
         )?;
 
         // Create rendering resources
-        let (src_picture, dst_picture) =
+        let (src_picture, src_format, render_filter, dst_picture) =
             Self::create_render_resources(ctx, window, src, src_depth, character_name)?;
 
         // Create overlay renderer
@@ -436,6 +455,11 @@ impl<'a> ThumbnailRenderer<'a> {
 
             // X11 Render Resources
             src_picture,
+            src_format,
+            render_filter,
+            source_pixmap: None,
+            composite_version_queried: false,
+            source_redirected: false,
             dst_picture,
             argb_format: ctx.formats.argb,
             software_buffer: None,
@@ -550,16 +574,27 @@ impl<'a> ThumbnailRenderer<'a> {
 
         // Choose the compositing strategy.
         //
-        // "software" (DEFAULT): fetch source pixels and downscale to the exact
-        //   thumbnail size in Rust, then upload and blit a complete image. This
-        //   avoids the XRender transform edge artifact.
-        //
-        // "render": the legacy XRender path, available for comparison.
+        // "render" (DEFAULT): scale the compositor's named source pixmap server-side.
+        // "software": read back and downscale source pixels on the CPU.
         let composite_mode = std::env::var("EPM_COMPOSITE")
-            .unwrap_or_else(|_| "software".to_string())
+            .unwrap_or_else(|_| "render".to_string())
             .to_lowercase();
 
         if composite_mode == "render" {
+            let render_source = std::env::var("EPM_RENDER_SOURCE")
+                .unwrap_or_else(|_| "pixmap".to_string())
+                .to_lowercase();
+            match render_source.as_str() {
+                "window" => {}
+                "pixmap" => {
+                    self.ensure_named_source_pixmap(character_name, src_width, src_height)?;
+                }
+                other => anyhow::bail!(
+                    "Unsupported EPM_RENDER_SOURCE '{}'; expected 'window' or 'pixmap'",
+                    other
+                ),
+            }
+
             // Legacy transform-based path (known to leave a black band in some setups).
             let transform = Transform {
                 matrix11: to_fixed(src_width.max(1) as f32 / dst_width.max(1) as f32),
@@ -604,6 +639,128 @@ impl<'a> ThumbnailRenderer<'a> {
         self.debug_capture(character_name, dimensions, src_width, src_height);
 
         Ok(true)
+    }
+
+    fn ensure_named_source_pixmap(
+        &mut self,
+        character_name: &str,
+        width: u16,
+        height: u16,
+    ) -> Result<()> {
+        if self
+            .source_pixmap
+            .is_some_and(|(_, current_width, current_height)| {
+                current_width == width && current_height == height
+            })
+        {
+            return Ok(());
+        }
+
+        if !self.composite_version_queried {
+            self.conn
+                .composite_query_version(0, 4)
+                .context("Failed to query Composite extension version")?
+                .reply()
+                .context("Failed to read Composite extension version")?;
+            self.composite_version_queried = true;
+        }
+
+        if !self.source_redirected {
+            self.conn
+                .composite_redirect_window(self.src, Redirect::AUTOMATIC)
+                .context(format!(
+                    "Failed to redirect source window for '{}'",
+                    character_name
+                ))?
+                .check()
+                .context(format!(
+                    "Could not Composite-redirect source window for '{}'",
+                    character_name
+                ))?;
+            self.source_redirected = true;
+        }
+
+        let pixmap = self
+            .conn
+            .generate_id()
+            .context("Failed to generate named source pixmap ID")?;
+        self.conn
+            .composite_name_window_pixmap(self.src, pixmap)
+            .context(format!(
+                "Failed to name source window pixmap for '{}'",
+                character_name
+            ))?
+            .check()
+            .context(format!(
+                "Source window for '{}' is not available as a Composite pixmap",
+                character_name
+            ))?;
+
+        let picture = self
+            .conn
+            .generate_id()
+            .context("Failed to generate named source picture ID")?;
+        let create_picture = self
+            .conn
+            .render_create_picture(
+                picture,
+                pixmap,
+                self.src_format,
+                &CreatePictureAux::new().repeat(Repeat::PAD),
+            )
+            .context(format!(
+                "Failed to create picture for named source pixmap '{}'",
+                character_name
+            ))?;
+        if let Err(error) = create_picture.check() {
+            if let Err(cleanup_error) = self.conn.free_pixmap(pixmap) {
+                error!(pixmap, error = %cleanup_error, "Failed to free rejected source pixmap");
+            }
+            return Err(error).context(format!(
+                "Failed to create picture for named source pixmap '{}'",
+                character_name
+            ));
+        }
+
+        let set_filter = self
+            .conn
+            .render_set_picture_filter(picture, self.render_filter.as_bytes(), &[])
+            .context(format!(
+                "Failed to set filter on named source picture for '{}'",
+                character_name
+            ))?;
+        if let Err(error) = set_filter.check() {
+            if let Err(cleanup_error) = self.conn.render_free_picture(picture) {
+                error!(picture, error = %cleanup_error, "Failed to free rejected source picture");
+            }
+            if let Err(cleanup_error) = self.conn.free_pixmap(pixmap) {
+                error!(pixmap, error = %cleanup_error, "Failed to free rejected source pixmap");
+            }
+            return Err(error).context(format!(
+                "Failed to set filter on named source picture for '{}'",
+                character_name
+            ));
+        }
+
+        let previous_picture = std::mem::replace(&mut self.src_picture, picture);
+        if let Err(error) = self.conn.render_free_picture(previous_picture) {
+            error!(
+                picture = previous_picture,
+                error = %error,
+                "Failed to free previous source picture"
+            );
+        }
+        if let Some((previous_pixmap, _, _)) = self.source_pixmap.replace((pixmap, width, height)) {
+            if let Err(error) = self.conn.free_pixmap(previous_pixmap) {
+                error!(
+                    pixmap = previous_pixmap,
+                    error = %error,
+                    "Failed to free previous named source pixmap"
+                );
+            }
+        }
+
+        Ok(())
     }
 
     /// Compositing strategy: fetch the source window pixels, downscale them in Rust to
@@ -948,6 +1105,33 @@ impl<'a> ThumbnailRenderer<'a> {
         let probe_h = src_height.min(16).max(1);
         let src_y = (src_height as i16 - probe_h as i16).max(0);
         self.probe_strip(self.src, "src-bottom", 0, src_y, src_width, probe_h);
+
+        if let Some((pixmap, width, height)) = self.source_pixmap {
+            info!(
+                pixmap,
+                width,
+                height,
+                "EPM_DEBUG: named source pixmap"
+            );
+            let pixmap_probe_h = height.min(16).max(1);
+            self.probe_strip(
+                pixmap,
+                "named-pixmap-bottom",
+                0,
+                (height - pixmap_probe_h) as i16,
+                width,
+                pixmap_probe_h,
+            );
+            let mid_y = (height / 2).saturating_sub(pixmap_probe_h / 2);
+            self.probe_strip(
+                pixmap,
+                "named-pixmap-mid",
+                0,
+                mid_y as i16,
+                width,
+                pixmap_probe_h,
+            );
+        }
 
         // Bottom strip of the thumbnail (destination) window.
         let dprobe_h = dimensions.height.min(16).max(1);
@@ -1303,6 +1487,21 @@ impl Drop for ThumbnailRenderer<'_> {
                 error = %e,
                 "Failed to free source picture"
             );
+        }
+
+        if let Some((pixmap, _, _)) = self.source_pixmap {
+            if let Err(e) = self.conn.free_pixmap(pixmap) {
+                error!(pixmap, error = %e, "Failed to free named source pixmap");
+            }
+        }
+
+        if self.source_redirected {
+            if let Err(e) = self
+                .conn
+                .composite_unredirect_window(self.src, Redirect::AUTOMATIC)
+            {
+                error!(window = self.src, error = %e, "Failed to unredirect source window");
+            }
         }
 
         if let Err(e) = self.conn.render_free_picture(self.dst_picture) {
