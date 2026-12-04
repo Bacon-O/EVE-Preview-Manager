@@ -1254,13 +1254,14 @@ mod tests {
                             .unwrap();
                         let pixels: Vec<u32> = reply
                             .data
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|bytes| {
-                                let bytes = bytes.try_into().unwrap();
                                 if ctx.conn.setup().image_byte_order == ImageOrder::LSB_FIRST {
-                                    u32::from_le_bytes(bytes)
+                                    u32::from_le_bytes(*bytes)
                                 } else {
-                                    u32::from_be_bytes(bytes)
+                                    u32::from_be_bytes(*bytes)
                                 }
                             })
                             .collect();

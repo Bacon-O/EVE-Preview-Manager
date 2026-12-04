@@ -381,8 +381,10 @@ mod tests {
 
     #[test]
     fn display_config_preserves_pixmap_render_path_setting() {
-        let mut profile = crate::config::profile::Profile::default();
-        profile.thumbnail_pixmap_render_path = true;
+        let profile = crate::config::profile::Profile {
+            thumbnail_pixmap_render_path: true,
+            ..Default::default()
+        };
         let config = DaemonConfig {
             profile,
             character_thumbnails: HashMap::new(),

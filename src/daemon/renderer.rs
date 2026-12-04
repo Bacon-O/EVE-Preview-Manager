@@ -62,7 +62,7 @@ pub struct ThumbnailRenderer<'a> {
     src_format: Pictformat,
     render_filter: &'static str,
     pixmap_render_path_enabled: bool,
-    source_pixmap: Option<(Pixmap, u16, u16, String)>,
+    source_pixmap: Option<(Pixmap, Picture, u16, u16, String)>,
     source_pixmap_stale: bool,
     composite_version_queried: bool,
     source_redirected: bool,
@@ -600,16 +600,16 @@ impl<'a> ThumbnailRenderer<'a> {
             let render_source = std::env::var("EPM_RENDER_SOURCE")
                 .unwrap_or_else(|_| default_source.to_string())
                 .to_lowercase();
-            match render_source.as_str() {
-                "window" => {}
+            let source_picture = match render_source.as_str() {
+                "window" => self.src_picture,
                 "pixmap" => {
-                    self.ensure_named_source_pixmap(character_name, src_width, src_height)?;
+                    self.ensure_named_source_pixmap(character_name, src_width, src_height)?
                 }
                 other => anyhow::bail!(
                     "Unsupported EPM_RENDER_SOURCE '{}'; expected 'window' or 'pixmap'",
                     other
                 ),
-            }
+            };
 
             // Legacy transform-based path (known to leave a black band in some setups).
             let transform = Transform {
@@ -619,12 +619,12 @@ impl<'a> ThumbnailRenderer<'a> {
                 ..Default::default()
             };
             self.conn
-                .render_set_picture_transform(self.src_picture, transform)
+                .render_set_picture_transform(source_picture, transform)
                 .context(format!("Failed to set transform for '{}'", character_name))?;
             self.conn
                 .render_composite(
                     PictOp::SRC,
-                    self.src_picture,
+                    source_picture,
                     0u32,
                     self.dst_picture,
                     0,
@@ -662,17 +662,15 @@ impl<'a> ThumbnailRenderer<'a> {
         character_name: &str,
         width: u16,
         height: u16,
-    ) -> Result<()> {
+    ) -> Result<Picture> {
         if !self.source_pixmap_stale
-            && self.source_pixmap.as_ref().is_some_and(
-                |(_, current_width, current_height, current_name)| {
-                    *current_width == width
-                        && *current_height == height
-                        && current_name == character_name
-                },
-            )
+            && let Some((_, picture, current_width, current_height, current_name)) =
+                self.source_pixmap.as_ref()
+            && *current_width == width
+            && *current_height == height
+            && current_name == character_name
         {
-            return Ok(());
+            return Ok(*picture);
         }
 
         if !self.composite_version_queried {
@@ -761,18 +759,17 @@ impl<'a> ThumbnailRenderer<'a> {
             ));
         }
 
-        let previous_picture = std::mem::replace(&mut self.src_picture, picture);
-        if let Err(error) = self.conn.render_free_picture(previous_picture) {
-            error!(
-                picture = previous_picture,
-                error = %error,
-                "Failed to free previous source picture"
-            );
-        }
-        if let Some((previous_pixmap, _, _, _)) =
+        if let Some((previous_pixmap, previous_picture, _, _, _)) =
             self.source_pixmap
-                .replace((pixmap, width, height, character_name.to_string()))
+                .replace((pixmap, picture, width, height, character_name.to_string()))
         {
+            if let Err(error) = self.conn.render_free_picture(previous_picture) {
+                error!(
+                    picture = previous_picture,
+                    error = %error,
+                    "Failed to free previous named source picture"
+                );
+            }
             if let Err(error) = self.conn.free_pixmap(previous_pixmap) {
                 error!(
                     pixmap = previous_pixmap,
@@ -783,7 +780,7 @@ impl<'a> ThumbnailRenderer<'a> {
         }
         self.source_pixmap_stale = false;
 
-        Ok(())
+        Ok(picture)
     }
 
     /// Compositing strategy: fetch the source window pixels, downscale them in Rust to
@@ -806,7 +803,10 @@ impl<'a> ThumbnailRenderer<'a> {
         //    1=green, 2=red. (Hand-parsing the raw GetImage data without the padding
         //    stride is what produced the smeared / "repeated" output.)
         let (src, _visual) = Image::get(&self.conn, self.src, 0, 0, src_width, src_height)
-            .context(format!("Failed to fetch source image for '{}'", character_name))?;
+            .context(format!(
+                "Failed to fetch source image for '{}'",
+                character_name
+            ))?;
         let src = src.convert(ScanlinePad::Pad32, BitsPerPixel::B32, ImageOrder::LsbFirst);
 
         self.ensure_software_buffer(character_name, dst_width, dst_height)?;
@@ -832,7 +832,10 @@ impl<'a> ThumbnailRenderer<'a> {
             ImageOrder::LsbFirst,
             Cow::Borrowed(&buffer.pixels),
         )
-        .context(format!("Invalid software image size for '{}'", character_name))?;
+        .context(format!(
+            "Invalid software image size for '{}'",
+            character_name
+        ))?;
         dst_image
             .put(&self.conn, buffer.pixmap, buffer.gc, 0, 0)
             .context(format!(
@@ -946,18 +949,18 @@ impl<'a> ThumbnailRenderer<'a> {
 
     /// Diagnostic: sample a drawable strip and report how much of it is (near-)black.
     /// Used only when `EPM_DEBUG_PIXELS` is enabled (see `debug_capture`).
-    fn probe_strip(
-        &self,
-        drawable: Window,
-        label: &str,
-        x: i16,
-        y: i16,
-        width: u16,
-        height: u16,
-    ) {
+    fn probe_strip(&self, drawable: Window, label: &str, x: i16, y: i16, width: u16, height: u16) {
         let img = match self
             .conn
-            .get_image(ImageFormat::Z_PIXMAP, drawable, x, y, width, height, u32::MAX)
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                drawable,
+                x,
+                y,
+                width,
+                height,
+                u32::MAX,
+            )
             .ok()
             .and_then(|c| c.reply().ok())
         {
@@ -1075,7 +1078,11 @@ impl<'a> ThumbnailRenderer<'a> {
             return;
         }
 
-        let src_geom = self.conn.get_geometry(self.src).ok().and_then(|c| c.reply().ok());
+        let src_geom = self
+            .conn
+            .get_geometry(self.src)
+            .ok()
+            .and_then(|c| c.reply().ok());
         let src_geom = match src_geom {
             Some(g) => g,
             None => {
@@ -1085,17 +1092,13 @@ impl<'a> ThumbnailRenderer<'a> {
         };
 
         let mut child_info: Vec<(u32, i16, i16, u16, u16)> = Vec::new();
-        if let Some(cookie) = self.conn.query_tree(self.src).ok() {
-            if let Some(q) = cookie.reply().ok() {
-                for &w in &q.children {
-                    let geo = self
-                        .conn
-                        .get_geometry(w)
-                        .ok()
-                        .and_then(|c| c.reply().ok());
-                    if let Some(g) = geo {
-                        child_info.push((w, g.x, g.y, g.width, g.height));
-                    }
+        if let Ok(cookie) = self.conn.query_tree(self.src)
+            && let Ok(q) = cookie.reply()
+        {
+            for &w in &q.children {
+                let geo = self.conn.get_geometry(w).ok().and_then(|c| c.reply().ok());
+                if let Some(g) = geo {
+                    child_info.push((w, g.x, g.y, g.width, g.height));
                 }
             }
         }
@@ -1125,18 +1128,13 @@ impl<'a> ThumbnailRenderer<'a> {
         );
 
         // Bottom strip of the source (EVE) window.
-        let probe_h = src_height.min(16).max(1);
+        let probe_h = src_height.clamp(1, 16);
         let src_y = (src_height as i16 - probe_h as i16).max(0);
         self.probe_strip(self.src, "src-bottom", 0, src_y, src_width, probe_h);
 
-        if let Some((pixmap, width, height, _)) = self.source_pixmap {
-            info!(
-                pixmap,
-                width,
-                height,
-                "EPM_DEBUG: named source pixmap"
-            );
-            let pixmap_probe_h = height.min(16).max(1);
+        if let Some((pixmap, _, width, height, _)) = self.source_pixmap {
+            info!(pixmap, width, height, "EPM_DEBUG: named source pixmap");
+            let pixmap_probe_h = height.clamp(1, 16);
             self.probe_strip(
                 pixmap,
                 "named-pixmap-bottom",
@@ -1157,14 +1155,28 @@ impl<'a> ThumbnailRenderer<'a> {
         }
 
         // Bottom strip of the thumbnail (destination) window.
-        let dprobe_h = dimensions.height.min(16).max(1);
+        let dprobe_h = dimensions.height.clamp(1, 16);
         let dsrc_y = (dimensions.height as i16 - dprobe_h as i16).max(0);
-        self.probe_strip(self.window, "dst-bottom", 0, dsrc_y, dimensions.width, dprobe_h);
+        self.probe_strip(
+            self.window,
+            "dst-bottom",
+            0,
+            dsrc_y,
+            dimensions.width,
+            dprobe_h,
+        );
 
         // Mid strip of the thumbnail as a non-black reference.
-        let mid_h = dimensions.height.min(8).max(1);
+        let mid_h = dimensions.height.clamp(1, 8);
         let mid_y = (dimensions.height / 2).saturating_sub(mid_h / 2);
-        self.probe_strip(self.window, "dst-mid", 0, mid_y as i16, dimensions.width, mid_h);
+        self.probe_strip(
+            self.window,
+            "dst-mid",
+            0,
+            mid_y as i16,
+            dimensions.width,
+            mid_h,
+        );
 
         // Exact bottom-to-top brightness profile of the thumbnail, so the black band height
         // is unambiguous (B=black, C=content). Sampled at centre-x and one quarter-x.
@@ -1176,7 +1188,12 @@ impl<'a> ThumbnailRenderer<'a> {
         // configured dimensions, the composite would only cover a sub-region and leave a
         // black band. Diagnosis confirmed window == configured (no mismatch), so the band
         // was a transform/sampling issue (fixed by the dst/src scale set in capture()).
-        if let Some(wg) = self.conn.get_geometry(self.window).ok().and_then(|c| c.reply().ok()) {
+        if let Some(wg) = self
+            .conn
+            .get_geometry(self.window)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
             info!(
                 %character_name,
                 window_w = wg.width,
@@ -1337,10 +1354,10 @@ impl<'a> ThumbnailRenderer<'a> {
     /// case the thumbnail keeps its current content and the overlay is not
     /// re-drawn, preserving the existing border/text state.
     pub fn update(&mut self, character_name: &str, dimensions: Dimensions) -> Result<bool> {
-        if !self
-            .capture(character_name, dimensions)
-            .context(format!("Failed to capture source window for '{}'", character_name))?
-        {
+        if !self.capture(character_name, dimensions).context(format!(
+            "Failed to capture source window for '{}'",
+            character_name
+        ))? {
             return Ok(false);
         }
         self.overlay(character_name, dimensions)
@@ -1464,32 +1481,11 @@ fn downscale_bgra_into(
             }
 
             let o = dy * dst_stride + dx * 4;
-            if n > 0 {
-                out[o] = (b / n) as u8;
-                out[o + 1] = (g / n) as u8;
-                out[o + 2] = (r / n) as u8;
-                out[o + 3] = 255; // opaque
-            }
+            out[o] = (b / n) as u8;
+            out[o + 1] = (g / n) as u8;
+            out[o + 2] = (r / n) as u8;
+            out[o + 3] = 255; // opaque
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn downscale_reuses_output_buffer_without_stale_pixels() {
-        let src = [
-            0, 0, 0, 255, 10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255,
-        ];
-        let mut out = Vec::new();
-
-        downscale_bgra_into(&src, 2, 2, 1, 1, &mut out);
-        assert_eq!(out, [15, 15, 15, 255]);
-
-        downscale_bgra_into(&src, 2, 2, 2, 1, &mut out);
-        assert_eq!(out, [10, 10, 10, 255, 20, 20, 20, 255]);
     }
 }
 
@@ -1512,19 +1508,21 @@ impl Drop for ThumbnailRenderer<'_> {
             );
         }
 
-        if let Some((pixmap, _, _, _)) = self.source_pixmap {
+        if let Some((pixmap, picture, _, _, _)) = self.source_pixmap {
+            if let Err(e) = self.conn.render_free_picture(picture) {
+                error!(picture, error = %e, "Failed to free named source picture");
+            }
             if let Err(e) = self.conn.free_pixmap(pixmap) {
                 error!(pixmap, error = %e, "Failed to free named source pixmap");
             }
         }
 
-        if self.source_redirected {
-            if let Err(e) = self
+        if self.source_redirected
+            && let Err(e) = self
                 .conn
                 .composite_unredirect_window(self.src, Redirect::AUTOMATIC)
-            {
-                error!(window = self.src, error = %e, "Failed to unredirect source window");
-            }
+        {
+            error!(window = self.src, error = %e, "Failed to unredirect source window");
         }
 
         if let Err(e) = self.conn.render_free_picture(self.dst_picture) {
@@ -1550,5 +1548,24 @@ impl Drop for ThumbnailRenderer<'_> {
         if let Err(e) = self.conn.flush() {
             error!(error = %e, "Failed to flush X11 connection during cleanup");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downscale_reuses_output_buffer_without_stale_pixels() {
+        let src = [
+            0, 0, 0, 255, 10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255,
+        ];
+        let mut out = Vec::new();
+
+        downscale_bgra_into(&src, 2, 2, 1, 1, &mut out);
+        assert_eq!(out, [15, 15, 15, 255]);
+
+        downscale_bgra_into(&src, 2, 2, 2, 1, &mut out);
+        assert_eq!(out, [10, 10, 10, 255, 20, 20, 20, 255]);
     }
 }
