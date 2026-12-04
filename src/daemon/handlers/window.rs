@@ -78,23 +78,8 @@ pub fn handle_damage_notify(
         .find(|(_, thumbnail)| thumbnail.damage() == event.damage)
         .map(|(source_window, _)| *source_window)
     {
-        // Throttle: skip the capture if we updated this thumbnail less than
-        // 100 ms ago. EVE generates DamageNotify at 60 FPS; doing a full
-        // Image::get per event would starve the event loop and the heartbeat.
         let thumbnail = ctx.eve_clients.get_mut(&source_window).expect("damage lookup");
-        if !thumbnail.capture_due() {
-            // Still clear the accumulated damage so the next event carries
-            // the full region, and yield back to the event loop immediately.
-            ctx.app_ctx
-                .conn
-                .damage_subtract(event.damage, 0u32, 0u32)?;
-            return Ok(());
-        }
-
-        let update_result = thumbnail.update(ctx.display_config, ctx.font_renderer);
-        thumbnail.mark_captured();
-
-        if let Err(error) = update_result {
+        if let Err(error) = thumbnail.update(ctx.display_config, ctx.font_renderer) {
             if is_stale_x11_window_error(&error) {
                 let character = ctx
                     .eve_clients

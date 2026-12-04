@@ -480,13 +480,33 @@ async fn run_event_loop(
                 formats,
             };
 
-            // Process all pending X11 events without blocking to ensure the queue is drained
-            // This prevents the event channel from filling up during heavy activity
-            while let Some(event) = ctx
-                .conn
-                .poll_for_event()
-                .context("Failed to poll for X11 event")?
-            {
+            // Process pending X11 events, yielding to tokio periodically so the
+            // heartbeat timer, IPC, and input stay responsive.
+            //
+            // Instead of a fixed event-count cap (which adds select overhead per
+            // batch), we use a time-based yield: process events for up to 100 ms,
+            // then break out so the tokio::select! at the bottom of the loop can
+            // service the heartbeat and other async work. This keeps FPS bounded
+            // by actual capture cost (no artificial cap) while guaranteeing the
+            // loop yields at least every 100 ms — well within the 15 s heartbeat
+            // timeout.
+            const MAX_BATCH_DURATION: std::time::Duration = std::time::Duration::from_millis(100);
+            let batch_start = std::time::Instant::now();
+            loop {
+                // Yield if we've been processing for too long
+                if batch_start.elapsed() >= MAX_BATCH_DURATION {
+                    break;
+                }
+
+                let event = match ctx
+                    .conn
+                    .poll_for_event()
+                    .context("Failed to poll for X11 event")?
+                {
+                    Some(event) => event,
+                    None => break,
+                };
+
                 // Scope the mutable borrows for event handling
                 {
                     let mut context = EventContext {

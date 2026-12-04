@@ -80,14 +80,6 @@ pub struct Thumbnail<'a> {
 
     pub current_position: Position, // Cached position for hit testing
 
-    // === Throttling ===
-    /// Timestamp of the last completed (or attempted) live capture.
-    /// Used to throttle damage-driven updates so that a constantly-rendering
-    /// source (e.g. EVE Online at 60 FPS) doesn't starve the event loop with
-    /// back-to-back `Image::get` round-trips.
-    /// `None` means "never captured yet" — always due.
-    last_capture: Option<std::time::Instant>,
-
     // === Backend ===
     renderer: ThumbnailRenderer<'a>,
 }
@@ -192,7 +184,6 @@ impl<'a> Thumbnail<'a> {
             preview_mode,
             dimensions,
             current_position: Position::new(x, y),
-            last_capture: None,
             renderer,
         };
         thumbnail.reconcile_visibility(display_config)?;
@@ -228,28 +219,6 @@ impl<'a> Thumbnail<'a> {
     pub fn effective_source_identity(&self) -> Option<SourceIdentity> {
         let name = self.effective_character_name();
         (!name.is_empty()).then(|| SourceIdentity::new(self.source_kind, name.to_string()))
-    }
-
-    // Throttle control
-
-    /// Minimum interval between live captures, driven by damage events.
-    /// 50 ms → ~20 FPS, smooth enough for a thumbnail while still yielding
-    /// regularly to the event loop for heartbeats and input.
-    const CAPTURE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-
-    /// Returns `true` if enough time has elapsed since the last capture that
-    /// a new damage-driven capture is allowed.
-    pub fn capture_due(&self) -> bool {
-        match &self.last_capture {
-            None => true,
-            Some(t) => t.elapsed() >= Self::CAPTURE_MIN_INTERVAL,
-        }
-    }
-
-    /// Records that a capture just completed (or was attempted), resetting the
-    /// throttle clock.
-    pub fn mark_captured(&mut self) {
-        self.last_capture = Some(std::time::Instant::now());
     }
 
     /// Returns the label that should be shown on the thumbnail.
