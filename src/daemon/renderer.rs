@@ -2,12 +2,9 @@
 //!
 //! Handles low-level X11 window creation, rendering, and resource management.
 
-use std::borrow::Cow;
-
 use anyhow::{Context, Result};
 use tracing::{debug, error, info, warn};
 use x11rb::connection::Connection;
-use x11rb::image::{BitsPerPixel, Image, ImageOrder, ScanlinePad};
 use x11rb::protocol::composite::{ConnectionExt as CompositeExt, Redirect};
 use x11rb::protocol::damage::{
     ConnectionExt as DamageExt, Damage, ReportLevel as DamageReportLevel,
@@ -26,16 +23,6 @@ use crate::x11::{AppContext, to_fixed};
 use super::font::FontRenderer;
 use super::overlay::{OverlayIdentity, OverlayRenderer};
 use crate::config::DisplayConfig;
-
-#[derive(Debug)]
-struct SoftwareBuffer {
-    pixmap: Pixmap,
-    gc: Gcontext,
-    picture: Picture,
-    width: u16,
-    height: u16,
-    pixels: Vec<u8>,
-}
 
 #[derive(Debug)]
 /// Handles low-level X11 window creation, rendering, and resource management.
@@ -67,9 +54,6 @@ pub struct ThumbnailRenderer<'a> {
     composite_version_queried: bool,
     source_redirected: bool,
     dst_picture: Picture,
-    /// ARGB (32-bit) picture format, used to build the software-downscaled source pixmap.
-    argb_format: Pictformat,
-    software_buffer: Option<SoftwareBuffer>,
 
     // === Overlay Renderer (handles text, border, pixmap) ===
     overlay: OverlayRenderer<'a>,
@@ -472,8 +456,6 @@ impl<'a> ThumbnailRenderer<'a> {
             composite_version_queried: false,
             source_redirected: false,
             dst_picture,
-            argb_format: ctx.formats.argb,
-            software_buffer: None,
 
             // Overlay
             overlay,
@@ -583,70 +565,52 @@ impl<'a> ThumbnailRenderer<'a> {
             return Ok(false);
         }
 
-        // Choose the compositing strategy.
-        //
-        // "render" (DEFAULT): scale the selected source picture server-side.
-        // "software": read back and downscale source pixels on the CPU.
-        let composite_mode = std::env::var("EPM_COMPOSITE")
-            .unwrap_or_else(|_| "render".to_string())
-            .to_lowercase();
-
-        if composite_mode == "render" {
-            let default_source = if self.pixmap_render_path_enabled {
-                "pixmap"
-            } else {
-                "window"
-            };
-            let render_source = std::env::var("EPM_RENDER_SOURCE")
-                .unwrap_or_else(|_| default_source.to_string())
-                .to_lowercase();
-            let source_picture = match render_source.as_str() {
-                "window" => self.src_picture,
-                "pixmap" => {
-                    self.ensure_named_source_pixmap(character_name, src_width, src_height)?
-                }
-                other => anyhow::bail!(
-                    "Unsupported EPM_RENDER_SOURCE '{}'; expected 'window' or 'pixmap'",
-                    other
-                ),
-            };
-
-            // Legacy transform-based path (known to leave a black band in some setups).
-            let transform = Transform {
-                matrix11: to_fixed(src_width.max(1) as f32 / dst_width.max(1) as f32),
-                matrix22: to_fixed(src_height.max(1) as f32 / dst_height.max(1) as f32),
-                matrix33: to_fixed(1.0),
-                ..Default::default()
-            };
-            self.conn
-                .render_set_picture_transform(source_picture, transform)
-                .context(format!("Failed to set transform for '{}'", character_name))?;
-            self.conn
-                .render_composite(
-                    PictOp::SRC,
-                    source_picture,
-                    0u32,
-                    self.dst_picture,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    dst_width,
-                    dst_height,
-                )
-                .context(format!(
-                    "Failed to composite source window for '{}'",
-                    character_name
-                ))?;
+        let default_source = if self.pixmap_render_path_enabled {
+            "pixmap"
         } else {
-            self.capture_software(character_name, src_width, src_height, dst_width, dst_height)
-                .context(format!(
-                    "Failed to software-composite source for '{}'",
-                    character_name
-                ))?;
-        }
+            "window"
+        };
+        let render_source = std::env::var("EPM_RENDER_SOURCE")
+            .unwrap_or_else(|_| default_source.to_string())
+            .to_lowercase();
+        let source_picture = match render_source.as_str() {
+            "window" => self.src_picture,
+            "pixmap" => self.ensure_named_source_pixmap(character_name, src_width, src_height)?,
+            other => anyhow::bail!(
+                "Unsupported EPM_RENDER_SOURCE '{}'; expected 'window' or 'pixmap'",
+                other
+            ),
+        };
+
+        // Legacy transform-based path (known to leave a black band in some setups).
+        let transform = Transform {
+            matrix11: to_fixed(src_width.max(1) as f32 / dst_width.max(1) as f32),
+            matrix22: to_fixed(src_height.max(1) as f32 / dst_height.max(1) as f32),
+            matrix33: to_fixed(1.0),
+            ..Default::default()
+        };
+        self.conn
+            .render_set_picture_transform(source_picture, transform)
+            .context(format!("Failed to set transform for '{}'", character_name))?;
+        self.conn
+            .render_composite(
+                PictOp::SRC,
+                source_picture,
+                0u32,
+                self.dst_picture,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                dst_width,
+                dst_height,
+            )
+            .context(format!(
+                "Failed to composite source window for '{}'",
+                character_name
+            ))?;
 
         // Optional diagnostic for the Cinnamon/mutter windowed-mode black-strip issue.
         // Enable with EPM_DEBUG_PIXELS=1. Logs capture geometry and pixel-probes the
@@ -781,170 +745,6 @@ impl<'a> ThumbnailRenderer<'a> {
         self.source_pixmap_stale = false;
 
         Ok(picture)
-    }
-
-    /// Compositing strategy: fetch the source window pixels, downscale them in Rust to
-    /// the exact thumbnail size, and blit the result 1:1 onto the thumbnail window.
-    ///
-    /// Unlike the XRender transform path, this computes every destination pixel
-    /// explicitly, so the entire thumbnail is always filled (no black band).
-    fn capture_software(
-        &mut self,
-        character_name: &str,
-        src_width: u16,
-        src_height: u16,
-        dst_width: u16,
-        dst_height: u16,
-    ) -> Result<()> {
-        // 1. Fetch the full source window contents and normalise it to a uniform
-        //    little-endian BGRA32 buffer. `Image::get` + `convert` handle the X11
-        //    scanline padding, byte order, and 24/32-bit depth for us, so the buffer
-        //    we downscale is exactly `src_w * src_h * 4` bytes with byte 0=blue,
-        //    1=green, 2=red. (Hand-parsing the raw GetImage data without the padding
-        //    stride is what produced the smeared / "repeated" output.)
-        let (src, _visual) = Image::get(&self.conn, self.src, 0, 0, src_width, src_height)
-            .context(format!(
-                "Failed to fetch source image for '{}'",
-                character_name
-            ))?;
-        let src = src.convert(ScanlinePad::Pad32, BitsPerPixel::B32, ImageOrder::LsbFirst);
-
-        self.ensure_software_buffer(character_name, dst_width, dst_height)?;
-        let buffer = self
-            .software_buffer
-            .as_mut()
-            .expect("software buffer was created");
-        downscale_bgra_into(
-            src.data(),
-            src.width() as u32,
-            src.height() as u32,
-            dst_width as u32,
-            dst_height as u32,
-            &mut buffer.pixels,
-        );
-
-        let dst_image = Image::new(
-            dst_width,
-            dst_height,
-            ScanlinePad::Pad32,
-            x11::ARGB_DEPTH,
-            BitsPerPixel::B32,
-            ImageOrder::LsbFirst,
-            Cow::Borrowed(&buffer.pixels),
-        )
-        .context(format!(
-            "Invalid software image size for '{}'",
-            character_name
-        ))?;
-        dst_image
-            .put(&self.conn, buffer.pixmap, buffer.gc, 0, 0)
-            .context(format!(
-                "Failed to upload software image for '{}'",
-                character_name
-            ))?;
-
-        let composite_result = self.conn.render_composite(
-            PictOp::SRC,
-            buffer.picture,
-            0u32,
-            self.dst_picture,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            dst_width,
-            dst_height,
-        );
-        composite_result.context(format!(
-            "Failed to blit software image for '{}'",
-            character_name
-        ))?;
-
-        // NOTE: intentionally do NOT flush here. `update()` composites the
-        // border/name overlay on top of this blit immediately after we return.
-        // A flush in between lets the compositor present the thumbnail *without*
-        // its overlay as an intermediate frame - the constant selected-border /
-        // name flicker seen under Cinnamon + Wayland (XWayland presents one frame
-        // per damage batch). Keeping the content blit and the overlay composite
-        // in the same X request batch guarantees they are presented as a single
-        // atomic frame; the enclosing event handler and the main event loop
-        // perform the one flush. (The legacy `render` path has no such flush.)
-        Ok(())
-    }
-
-    fn ensure_software_buffer(
-        &mut self,
-        character_name: &str,
-        width: u16,
-        height: u16,
-    ) -> Result<()> {
-        if self
-            .software_buffer
-            .as_ref()
-            .is_some_and(|buffer| buffer.width == width && buffer.height == height)
-        {
-            return Ok(());
-        }
-
-        let pixmap = self
-            .conn
-            .generate_id()
-            .context("Failed to generate software pixmap ID")?;
-        let gc = self
-            .conn
-            .generate_id()
-            .context("Failed to generate software GC ID")?;
-        let picture = self
-            .conn
-            .generate_id()
-            .context("Failed to generate software picture ID")?;
-
-        self.conn
-            .create_pixmap(x11::ARGB_DEPTH, pixmap, self.root, width, height)
-            .context(format!(
-                "Failed to create software pixmap for '{}'",
-                character_name
-            ))?;
-        self.conn
-            .create_gc(gc, pixmap, &CreateGCAux::new())
-            .context(format!(
-                "Failed to create software GC for '{}'",
-                character_name
-            ))?;
-        self.conn
-            .render_create_picture(picture, pixmap, self.argb_format, &CreatePictureAux::new())
-            .context(format!(
-                "Failed to create software picture for '{}'",
-                character_name
-            ))?;
-
-        let previous = self.software_buffer.replace(SoftwareBuffer {
-            pixmap,
-            gc,
-            picture,
-            width,
-            height,
-            pixels: vec![0; width as usize * height as usize * 4],
-        });
-        if let Some(previous) = previous {
-            self.release_software_buffer(previous);
-        }
-
-        Ok(())
-    }
-
-    fn release_software_buffer(&self, buffer: SoftwareBuffer) {
-        if let Err(error) = self.conn.render_free_picture(buffer.picture) {
-            error!(picture = buffer.picture, error = %error, "Failed to free software picture");
-        }
-        if let Err(error) = self.conn.free_gc(buffer.gc) {
-            error!(gc = buffer.gc, error = %error, "Failed to free software GC");
-        }
-        if let Err(error) = self.conn.free_pixmap(buffer.pixmap) {
-            error!(pixmap = buffer.pixmap, error = %error, "Failed to free software pixmap");
-        }
     }
 
     /// Diagnostic: sample a drawable strip and report how much of it is (near-)black.
@@ -1430,65 +1230,6 @@ impl<'a> ThumbnailRenderer<'a> {
     }
 }
 
-/// Box-average downscale of a little-endian BGRA32 buffer (byte 0 = blue, 1 = green,
-/// 2 = red, 3 = alpha), tightly packed at `src_w * 4` bytes per row, into an opaque BGRA
-/// buffer of exactly `dst_w` x `dst_h`. This is the transform-free scaling used by
-/// [`ThumbnailRenderer::capture_software`]: every destination pixel is the average of
-/// its source block, so the whole thumbnail is guaranteed to be filled with no
-/// RenderTransform / composite-region edge effects.
-fn downscale_bgra_into(
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-    out: &mut Vec<u8>,
-) {
-    let src_w = src_w as usize;
-    let src_h = src_h as usize;
-    let dst_w = dst_w as usize;
-    let dst_h = dst_h as usize;
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        out.clear();
-        return;
-    }
-    let src_stride = src_w * 4;
-    let dst_stride = dst_w * 4;
-    out.resize(dst_h * dst_stride, 0);
-
-    for dy in 0..dst_h {
-        // Source-row range this destination row covers (guaranteed non-empty & in-bounds).
-        let y0 = dy * src_h / dst_h;
-        let y1 = ((dy + 1) * src_h / dst_h).max(y0 + 1);
-        for dx in 0..dst_w {
-            // Source-column range this destination pixel covers.
-            let x0 = dx * src_w / dst_w;
-            let x1 = ((dx + 1) * src_w / dst_w).max(x0 + 1);
-
-            let mut b = 0u64;
-            let mut g = 0u64;
-            let mut r = 0u64;
-            let mut n = 0u64;
-            for py in y0..y1 {
-                let row = &src[py * src_stride..(py * src_stride) + src_w * 4];
-                for px in x0..x1 {
-                    let i = px * 4;
-                    b += row[i] as u64;
-                    g += row[i + 1] as u64;
-                    r += row[i + 2] as u64;
-                    n += 1;
-                }
-            }
-
-            let o = dy * dst_stride + dx * 4;
-            out[o] = (b / n) as u8;
-            out[o + 1] = (g / n) as u8;
-            out[o + 2] = (r / n) as u8;
-            out[o + 3] = 255; // opaque
-        }
-    }
-}
-
 impl Drop for ThumbnailRenderer<'_> {
     fn drop(&mut self) {
         // Clean up each resource independently to prevent cascade failures
@@ -1533,10 +1274,6 @@ impl Drop for ThumbnailRenderer<'_> {
             );
         }
 
-        if let Some(buffer) = self.software_buffer.take() {
-            self.release_software_buffer(buffer);
-        }
-
         if let Err(e) = self.conn.destroy_window(self.window) {
             error!(
                 window = self.window,
@@ -1548,24 +1285,5 @@ impl Drop for ThumbnailRenderer<'_> {
         if let Err(e) = self.conn.flush() {
             error!(error = %e, "Failed to flush X11 connection during cleanup");
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn downscale_reuses_output_buffer_without_stale_pixels() {
-        let src = [
-            0, 0, 0, 255, 10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255,
-        ];
-        let mut out = Vec::new();
-
-        downscale_bgra_into(&src, 2, 2, 1, 1, &mut out);
-        assert_eq!(out, [15, 15, 15, 255]);
-
-        downscale_bgra_into(&src, 2, 2, 2, 1, &mut out);
-        assert_eq!(out, [10, 10, 10, 255, 20, 20, 20, 255]);
     }
 }
