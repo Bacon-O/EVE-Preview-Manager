@@ -454,9 +454,9 @@ impl<'a> ThumbnailRenderer<'a> {
     ///
     /// # Returns
     /// `Ok(true)` when the capture completed, `Ok(false)` when the source was
-    /// still rendering (or unmapped) and the capture was skipped to avoid a
-    /// partial/blank image or a long stall. The caller should retry on the next
-    /// update cycle — the thumbnail keeps its current content in the meantime.
+    /// unmapped or the window was not yet sized and the capture was skipped.
+    /// The caller should retry on the next update cycle — the thumbnail keeps
+    /// its current content in the meantime.
     ///
     /// # Errors
     /// Returns an error if X11 composite operations fail.
@@ -525,43 +525,6 @@ impl<'a> ThumbnailRenderer<'a> {
                 width = dst_width,
                 height = dst_height,
                 "Thumbnail window not yet sized; skipping capture"
-            );
-            return Ok(false);
-        }
-
-        // Wait briefly for the source to be quiet (no pending Damage) before
-        // reading pixels. If the source is still rendering after a short settle
-        // window, skip this frame entirely — the thumbnail keeps its current
-        // content and the next update (driven by DamageNotify) will retry once
-        // the source is idle. This prevents both:
-        //   * mid-frame captures (flicker / blank thumbnails), and
-        //   * the X server blocking for up to 10 s in `Image::get` when EVE is
-        //     in a heavy VFX / loading phase, which stalls the daemon event loop
-        //     and makes the UI unresponsive.
-        for _ in 0..5 {
-            let (dx, dy) = self
-                .conn
-                .damage_subtract(self.damage, 0, 0, u16::MAX, u16::MAX)
-                .context("Failed to subtract damage during settle check")?
-                .reply()
-                .context("Failed to query damage state during settle check")?
-                .extent();
-            if dx == 0 && dy == 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let (dx, dy) = self
-            .conn
-            .damage_subtract(self.damage, 0, 0, u16::MAX, u16::MAX)
-            .context("Failed to subtract damage (final check)")?
-            .reply()
-            .context("Failed to query damage state (final check)")?
-            .extent();
-        if dx != 0 || dy != 0 {
-            tracing::debug!(
-                character = %character_name,
-                "Source still rendering; skipping frame to avoid a partial capture"
             );
             return Ok(false);
         }
