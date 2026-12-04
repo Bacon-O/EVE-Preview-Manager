@@ -61,7 +61,7 @@ pub struct ThumbnailRenderer<'a> {
     src_picture: Picture,
     src_format: Pictformat,
     render_filter: &'static str,
-    source_pixmap: Option<(Pixmap, u16, u16)>,
+    source_pixmap: Option<(Pixmap, u16, u16, String)>,
     composite_version_queried: bool,
     source_redirected: bool,
     dst_picture: Picture,
@@ -649,8 +649,11 @@ impl<'a> ThumbnailRenderer<'a> {
     ) -> Result<()> {
         if self
             .source_pixmap
-            .is_some_and(|(_, current_width, current_height)| {
-                current_width == width && current_height == height
+            .as_ref()
+            .is_some_and(|(_, current_width, current_height, current_name)| {
+                *current_width == width
+                    && *current_height == height
+                    && current_name == character_name
             })
         {
             return Ok(());
@@ -750,7 +753,12 @@ impl<'a> ThumbnailRenderer<'a> {
                 "Failed to free previous source picture"
             );
         }
-        if let Some((previous_pixmap, _, _)) = self.source_pixmap.replace((pixmap, width, height)) {
+        if let Some((previous_pixmap, _, _, _)) = self.source_pixmap.replace((
+            pixmap,
+            width,
+            height,
+            character_name.to_string(),
+        )) {
             if let Err(error) = self.conn.free_pixmap(previous_pixmap) {
                 error!(
                     pixmap = previous_pixmap,
@@ -1106,7 +1114,7 @@ impl<'a> ThumbnailRenderer<'a> {
         let src_y = (src_height as i16 - probe_h as i16).max(0);
         self.probe_strip(self.src, "src-bottom", 0, src_y, src_width, probe_h);
 
-        if let Some((pixmap, width, height)) = self.source_pixmap {
+        if let Some((pixmap, width, height, _)) = self.source_pixmap {
             info!(
                 pixmap,
                 width,
@@ -1489,7 +1497,7 @@ impl Drop for ThumbnailRenderer<'_> {
             );
         }
 
-        if let Some((pixmap, _, _)) = self.source_pixmap {
+        if let Some((pixmap, _, _, _)) = self.source_pixmap {
             if let Err(e) = self.conn.free_pixmap(pixmap) {
                 error!(pixmap, error = %e, "Failed to free named source pixmap");
             }
