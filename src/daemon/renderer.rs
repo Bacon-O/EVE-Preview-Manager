@@ -452,9 +452,15 @@ impl<'a> ThumbnailRenderer<'a> {
     ///
     /// This applies the necessary scaling transform to fit the source content into the thumbnail dimensions.
     ///
+    /// # Returns
+    /// `Ok(true)` when the capture completed, `Ok(false)` when the source was
+    /// still rendering (or unmapped) and the capture was skipped to avoid a
+    /// partial/blank image or a long stall. The caller should retry on the next
+    /// update cycle — the thumbnail keeps its current content in the meantime.
+    ///
     /// # Errors
     /// Returns an error if X11 composite operations fail.
-    pub fn capture(&self, character_name: &str, dimensions: Dimensions) -> Result<()> {
+    pub fn capture(&self, character_name: &str, dimensions: Dimensions) -> Result<bool> {
         // Query attributes to check map state
         let attr_cookie = self.conn.get_window_attributes(self.src)?;
         let attrs = attr_cookie.reply()?;
@@ -469,7 +475,7 @@ impl<'a> ThumbnailRenderer<'a> {
                 src_window = self.src,
                 "Skipping capture of unmapped window"
             );
-            return Ok(()); // Skip capture to prevent crash
+            return Ok(false); // Skip capture to prevent crash
         }
 
         // NOTE: Query geometry fresh every frame.
@@ -511,7 +517,7 @@ impl<'a> ThumbnailRenderer<'a> {
                 height = src_height,
                 "Skipping capture of 1x1/empty window (likely not mapped yet)"
             );
-            return Ok(());
+            return Ok(false);
         }
         if dst_width <= 1 || dst_height <= 1 {
             tracing::trace!(
@@ -520,7 +526,44 @@ impl<'a> ThumbnailRenderer<'a> {
                 height = dst_height,
                 "Thumbnail window not yet sized; skipping capture"
             );
-            return Ok(());
+            return Ok(false);
+        }
+
+        // Wait briefly for the source to be quiet (no pending Damage) before
+        // reading pixels. If the source is still rendering after a short settle
+        // window, skip this frame entirely — the thumbnail keeps its current
+        // content and the next update (driven by DamageNotify) will retry once
+        // the source is idle. This prevents both:
+        //   * mid-frame captures (flicker / blank thumbnails), and
+        //   * the X server blocking for up to 10 s in `Image::get` when EVE is
+        //     in a heavy VFX / loading phase, which stalls the daemon event loop
+        //     and makes the UI unresponsive.
+        for _ in 0..5 {
+            let (dx, dy) = self
+                .conn
+                .damage_subtract(self.damage, 0, 0, u16::MAX, u16::MAX)
+                .context("Failed to subtract damage during settle check")?
+                .reply()
+                .context("Failed to query damage state during settle check")?
+                .extent();
+            if dx == 0 && dy == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let (dx, dy) = self
+            .conn
+            .damage_subtract(self.damage, 0, 0, u16::MAX, u16::MAX)
+            .context("Failed to subtract damage (final check)")?
+            .reply()
+            .context("Failed to query damage state (final check)")?
+            .extent();
+        if dx != 0 || dy != 0 {
+            tracing::debug!(
+                character = %character_name,
+                "Source still rendering; skipping frame to avoid a partial capture"
+            );
+            return Ok(false);
         }
 
         // Choose the compositing strategy.
@@ -582,7 +625,7 @@ impl<'a> ThumbnailRenderer<'a> {
         // bar can be localised to either the captured source or the composited output.
         self.debug_capture(character_name, dimensions, src_width, src_height);
 
-        Ok(())
+        Ok(true)
     }
 
     /// Compositing strategy: fetch the source window pixels, downscale them in Rust to
@@ -688,7 +731,15 @@ impl<'a> ThumbnailRenderer<'a> {
             character_name
         ))?;
 
-        self.conn.flush()?;
+        // NOTE: intentionally do NOT flush here. `update()` composites the
+        // border/name overlay on top of this blit immediately after we return.
+        // A flush in between lets the compositor present the thumbnail *without*
+        // its overlay as an intermediate frame - the constant selected-border /
+        // name flicker seen under Cinnamon + Wayland (XWayland presents one frame
+        // per damage batch). Keeping the content blit and the overlay composite
+        // in the same X request batch guarantees they are presented as a single
+        // atomic frame; the enclosing event handler and the main event loop
+        // perform the one flush. (The legacy `render` path has no such flush.)
         Ok(())
     }
 
@@ -1052,14 +1103,21 @@ impl<'a> ThumbnailRenderer<'a> {
     }
 
     /// Logic for full update cycle: capture source -> apply overlay.
-    pub fn update(&self, character_name: &str, dimensions: Dimensions) -> Result<()> {
-        self.capture(character_name, dimensions).context(format!(
-            "Failed to capture source window for '{}'",
-            character_name
-        ))?;
+    ///
+    /// Returns `Ok(true)` when the redraw completed, or `Ok(false)` when the
+    /// capture was skipped (source still rendering or unmapped). In the skip
+    /// case the thumbnail keeps its current content and the overlay is not
+    /// re-drawn, preserving the existing border/text state.
+    pub fn update(&self, character_name: &str, dimensions: Dimensions) -> Result<bool> {
+        if !self
+            .capture(character_name, dimensions)
+            .context(format!("Failed to capture source window for '{}'", character_name))?
+        {
+            return Ok(false);
+        }
         self.overlay(character_name, dimensions)
             .context(format!("Failed to apply overlay for '{}'", character_name))?;
-        Ok(())
+        Ok(true)
     }
 
     /// Logic for static update cycle: fill static color -> apply overlay.

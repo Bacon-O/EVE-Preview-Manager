@@ -440,7 +440,12 @@ impl<'a> Thumbnail<'a> {
             }
             _ => match preview_mode {
                 crate::common::types::PreviewMode::Live => {
-                    self.renderer
+                    // `renderer.update` returns `Ok(false)` when the source is
+                    // still rendering and the capture was skipped. We simply
+                    // discard the bool — the thumbnail keeps its current content
+                    // and the next DamageNotify will trigger a retry.
+                    let _ = self
+                        .renderer
                         .update(self.effective_character_name(), self.dimensions)?;
                 }
                 crate::common::types::PreviewMode::Static { color } => {
