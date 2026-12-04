@@ -12,7 +12,7 @@ use x11rb::protocol::damage::{
     ConnectionExt as DamageExt, Damage, ReportLevel as DamageReportLevel,
 };
 use x11rb::protocol::render::{
-    ConnectionExt as RenderExt, CreatePictureAux, PictOp, Pictformat, Picture, Repeat, Transform,
+    ConnectionExt as RenderExt, CreatePictureAux, PictOp, Pictformat, Picture, Transform,
 };
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
@@ -25,6 +25,16 @@ use crate::x11::{AppContext, to_fixed};
 use super::font::FontRenderer;
 use super::overlay::{OverlayIdentity, OverlayRenderer};
 use crate::config::DisplayConfig;
+
+#[derive(Debug)]
+struct SoftwareBuffer {
+    pixmap: Pixmap,
+    gc: Gcontext,
+    picture: Picture,
+    width: u16,
+    height: u16,
+    pixels: Vec<u8>,
+}
 
 #[derive(Debug)]
 /// Handles low-level X11 window creation, rendering, and resource management.
@@ -51,6 +61,7 @@ pub struct ThumbnailRenderer<'a> {
     dst_picture: Picture,
     /// ARGB (32-bit) picture format, used to build the software-downscaled source pixmap.
     argb_format: Pictformat,
+    software_buffer: Option<SoftwareBuffer>,
 
     // === Overlay Renderer (handles text, border, pixmap) ===
     overlay: OverlayRenderer<'a>,
@@ -241,7 +252,7 @@ impl<'a> ThumbnailRenderer<'a> {
                 src_picture,
                 src,
                 src_format,
-                &CreatePictureAux::new().repeat(Repeat::PAD),
+                &CreatePictureAux::new(),
             )
             .context(format!(
                 "Failed to create source picture for '{}'",
@@ -427,6 +438,7 @@ impl<'a> ThumbnailRenderer<'a> {
             src_picture,
             dst_picture,
             argb_format: ctx.formats.argb,
+            software_buffer: None,
 
             // Overlay
             overlay,
@@ -466,7 +478,7 @@ impl<'a> ThumbnailRenderer<'a> {
     ///
     /// # Errors
     /// Returns an error if X11 composite operations fail.
-    pub fn capture(&self, character_name: &str, dimensions: Dimensions) -> Result<bool> {
+    pub fn capture(&mut self, character_name: &str, dimensions: Dimensions) -> Result<bool> {
         // Query attributes to check map state
         // Pipeline independent queries together to avoid a server round-trip per query.
         let attr_cookie = self.conn.get_window_attributes(self.src)?;
@@ -538,17 +550,13 @@ impl<'a> ThumbnailRenderer<'a> {
 
         // Choose the compositing strategy.
         //
-        // "software": fetch the source pixels, box-average downscale them
-        //   to the exact thumbnail size in Rust, upload to a 32-bit pixmap and blit
-        //   it 1:1 onto the window. Every destination pixel is computed explicitly,
-        //   so the whole thumbnail is always filled - there is no XRender
-        //   RenderTransform / RenderComposite region interaction, which is what left
-        //   the ~22px black band at the bottom in the Cinnamon/windowed-EVE setup.
+        // "software" (DEFAULT): fetch source pixels and downscale to the exact
+        //   thumbnail size in Rust, then upload and blit a complete image. This
+        //   avoids the XRender transform edge artifact.
         //
-        // "render" (DEFAULT): scale on the X server/GPU. PAD repeats edge pixels
-        //   when bilinear filtering samples beyond the source bounds.
+        // "render": the legacy XRender path, available for comparison.
         let composite_mode = std::env::var("EPM_COMPOSITE")
-            .unwrap_or_else(|_| "render".to_string())
+            .unwrap_or_else(|_| "software".to_string())
             .to_lowercase();
 
         if composite_mode == "render" {
@@ -604,7 +612,7 @@ impl<'a> ThumbnailRenderer<'a> {
     /// Unlike the XRender transform path, this computes every destination pixel
     /// explicitly, so the entire thumbnail is always filled (no black band).
     fn capture_software(
-        &self,
+        &mut self,
         character_name: &str,
         src_width: u16,
         src_height: u16,
@@ -621,32 +629,19 @@ impl<'a> ThumbnailRenderer<'a> {
             .context(format!("Failed to fetch source image for '{}'", character_name))?;
         let src = src.convert(ScanlinePad::Pad32, BitsPerPixel::B32, ImageOrder::LsbFirst);
 
-        // 2. Box-average downscale to the exact destination size (opaque BGRA).
-        let data = downscale_bgra(
+        self.ensure_software_buffer(character_name, dst_width, dst_height)?;
+        let buffer = self
+            .software_buffer
+            .as_mut()
+            .expect("software buffer was created");
+        downscale_bgra_into(
             src.data(),
             src.width() as u32,
             src.height() as u32,
             dst_width as u32,
             dst_height as u32,
+            &mut buffer.pixels,
         );
-
-        // 3. Upload the result to a 32-bit pixmap. `Image::put` handles the server's
-        //    scanline padding and byte order for the upload, so no manual left_pad math.
-        let pixmap = self
-            .conn
-            .generate_id()
-            .context("Failed to generate pixmap ID")?;
-        self.conn
-            .create_pixmap(x11::ARGB_DEPTH, pixmap, self.root, dst_width, dst_height)
-            .context(format!("Failed to create software pixmap for '{}'", character_name))?;
-
-        let gc = self
-            .conn
-            .generate_id()
-            .context("Failed to generate GC ID")?;
-        self.conn
-            .create_gc(gc, pixmap, &CreateGCAux::new())
-            .context(format!("Failed to create GC for '{}'", character_name))?;
 
         let dst_image = Image::new(
             dst_width,
@@ -655,34 +650,19 @@ impl<'a> ThumbnailRenderer<'a> {
             x11::ARGB_DEPTH,
             BitsPerPixel::B32,
             ImageOrder::LsbFirst,
-            Cow::Owned(data),
+            Cow::Borrowed(&buffer.pixels),
         )
         .context(format!("Invalid software image size for '{}'", character_name))?;
         dst_image
-            .put(&self.conn, pixmap, gc, 0, 0)
+            .put(&self.conn, buffer.pixmap, buffer.gc, 0, 0)
             .context(format!(
                 "Failed to upload software image for '{}'",
-                character_name
-            ))?;
-        self.conn.free_gc(gc)?;
-
-        // 4. Blit the pixmap 1:1 onto the thumbnail window, then release the transient
-        //    resources. The blit itself is a plain opaque copy, so the whole window is
-        //    covered regardless of any source/destination size or transform.
-        let picture = self
-            .conn
-            .generate_id()
-            .context("Failed to generate picture ID")?;
-        self.conn
-            .render_create_picture(picture, pixmap, self.argb_format, &CreatePictureAux::new())
-            .context(format!(
-                "Failed to create software picture for '{}'",
                 character_name
             ))?;
 
         let composite_result = self.conn.render_composite(
             PictOp::SRC,
-            picture,
+            buffer.picture,
             0u32,
             self.dst_picture,
             0,
@@ -694,8 +674,6 @@ impl<'a> ThumbnailRenderer<'a> {
             dst_width,
             dst_height,
         );
-        let _ = self.conn.render_free_picture(picture);
-        let _ = self.conn.free_pixmap(pixmap);
         composite_result.context(format!(
             "Failed to blit software image for '{}'",
             character_name
@@ -711,6 +689,79 @@ impl<'a> ThumbnailRenderer<'a> {
         // atomic frame; the enclosing event handler and the main event loop
         // perform the one flush. (The legacy `render` path has no such flush.)
         Ok(())
+    }
+
+    fn ensure_software_buffer(
+        &mut self,
+        character_name: &str,
+        width: u16,
+        height: u16,
+    ) -> Result<()> {
+        if self
+            .software_buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.width == width && buffer.height == height)
+        {
+            return Ok(());
+        }
+
+        let pixmap = self
+            .conn
+            .generate_id()
+            .context("Failed to generate software pixmap ID")?;
+        let gc = self
+            .conn
+            .generate_id()
+            .context("Failed to generate software GC ID")?;
+        let picture = self
+            .conn
+            .generate_id()
+            .context("Failed to generate software picture ID")?;
+
+        self.conn
+            .create_pixmap(x11::ARGB_DEPTH, pixmap, self.root, width, height)
+            .context(format!(
+                "Failed to create software pixmap for '{}'",
+                character_name
+            ))?;
+        self.conn
+            .create_gc(gc, pixmap, &CreateGCAux::new())
+            .context(format!(
+                "Failed to create software GC for '{}'",
+                character_name
+            ))?;
+        self.conn
+            .render_create_picture(picture, pixmap, self.argb_format, &CreatePictureAux::new())
+            .context(format!(
+                "Failed to create software picture for '{}'",
+                character_name
+            ))?;
+
+        let previous = self.software_buffer.replace(SoftwareBuffer {
+            pixmap,
+            gc,
+            picture,
+            width,
+            height,
+            pixels: vec![0; width as usize * height as usize * 4],
+        });
+        if let Some(previous) = previous {
+            self.release_software_buffer(previous);
+        }
+
+        Ok(())
+    }
+
+    fn release_software_buffer(&self, buffer: SoftwareBuffer) {
+        if let Err(error) = self.conn.render_free_picture(buffer.picture) {
+            error!(picture = buffer.picture, error = %error, "Failed to free software picture");
+        }
+        if let Err(error) = self.conn.free_gc(buffer.gc) {
+            error!(gc = buffer.gc, error = %error, "Failed to free software GC");
+        }
+        if let Err(error) = self.conn.free_pixmap(buffer.pixmap) {
+            error!(pixmap = buffer.pixmap, error = %error, "Failed to free software pixmap");
+        }
     }
 
     /// Diagnostic: sample a drawable strip and report how much of it is (near-)black.
@@ -1078,7 +1129,7 @@ impl<'a> ThumbnailRenderer<'a> {
     /// capture was skipped (source still rendering or unmapped). In the skip
     /// case the thumbnail keeps its current content and the overlay is not
     /// re-drawn, preserving the existing border/text state.
-    pub fn update(&self, character_name: &str, dimensions: Dimensions) -> Result<bool> {
+    pub fn update(&mut self, character_name: &str, dimensions: Dimensions) -> Result<bool> {
         if !self
             .capture(character_name, dimensions)
             .context(format!("Failed to capture source window for '{}'", character_name))?
@@ -1161,18 +1212,25 @@ impl<'a> ThumbnailRenderer<'a> {
 /// [`ThumbnailRenderer::capture_software`]: every destination pixel is the average of
 /// its source block, so the whole thumbnail is guaranteed to be filled with no
 /// RenderTransform / composite-region edge effects.
-fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+fn downscale_bgra_into(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    out: &mut Vec<u8>,
+) {
     let src_w = src_w as usize;
     let src_h = src_h as usize;
     let dst_w = dst_w as usize;
     let dst_h = dst_h as usize;
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        return Vec::new();
+        out.clear();
+        return;
     }
-    // Uniform 4-bytes-per-pixel layout (B32/Pad32), so the row stride is exactly src_w * 4.
     let src_stride = src_w * 4;
     let dst_stride = dst_w * 4;
-    let mut out = vec![0u8; dst_h * dst_stride];
+    out.resize(dst_h * dst_stride, 0);
 
     for dy in 0..dst_h {
         // Source-row range this destination row covers (guaranteed non-empty & in-bounds).
@@ -1207,7 +1265,25 @@ fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) ->
             }
         }
     }
-    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downscale_reuses_output_buffer_without_stale_pixels() {
+        let src = [
+            0, 0, 0, 255, 10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255,
+        ];
+        let mut out = Vec::new();
+
+        downscale_bgra_into(&src, 2, 2, 1, 1, &mut out);
+        assert_eq!(out, [15, 15, 15, 255]);
+
+        downscale_bgra_into(&src, 2, 2, 2, 1, &mut out);
+        assert_eq!(out, [10, 10, 10, 255, 20, 20, 20, 255]);
+    }
 }
 
 impl Drop for ThumbnailRenderer<'_> {
@@ -1235,6 +1311,10 @@ impl Drop for ThumbnailRenderer<'_> {
                 error = %e,
                 "Failed to free destination picture"
             );
+        }
+
+        if let Some(buffer) = self.software_buffer.take() {
+            self.release_software_buffer(buffer);
         }
 
         if let Err(e) = self.conn.destroy_window(self.window) {

@@ -444,9 +444,9 @@ impl<'a> Thumbnail<'a> {
                     // unmapped or the window is not yet sized and the capture
                     // was skipped. We discard the bool — the thumbnail keeps
                     // its current content and the next event will retry.
-                    let _ = self
-                        .renderer
-                        .update(self.effective_character_name(), self.dimensions)?;
+                    let character_name = self.effective_character_name().to_string();
+                    let dimensions = self.dimensions;
+                    let _ = self.renderer.update(&character_name, dimensions)?;
                 }
                 crate::common::types::PreviewMode::Static { color } => {
                     let color_u32 = crate::manager::utils::parse_hex_color(color)
