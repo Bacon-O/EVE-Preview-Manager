@@ -281,8 +281,9 @@ impl<'a> ThumbnailRenderer<'a> {
             .conn
             .generate_id()
             .context("Failed to generate ID for damage tracking")?;
+        // Coalesce a burst of damaged rectangles into one capture per damage cycle.
         ctx.conn
-            .damage_create(damage, src, DamageReportLevel::RAW_RECTANGLES)
+            .damage_create(damage, src, DamageReportLevel::NON_EMPTY)
             .context(format!(
                 "Failed to create damage tracking for '{}' (check DAMAGE extension)",
                 character_name
@@ -539,9 +540,9 @@ impl<'a> ThumbnailRenderer<'a> {
         //   the ~22px black band at the bottom in the Cinnamon/windowed-EVE setup.
         //
         // "render": the legacy XRender RenderTransform + RenderComposite path. Kept
-        //   only for side-by-side comparison / bisection.
+        //   as the default because it keeps frame capture on the X server/GPU.
         let composite_mode = std::env::var("EPM_COMPOSITE")
-            .unwrap_or_else(|_| "software".to_string())
+            .unwrap_or_else(|_| "render".to_string())
             .to_lowercase();
 
         if composite_mode == "render" {

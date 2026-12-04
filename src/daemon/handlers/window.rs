@@ -78,7 +78,19 @@ pub fn handle_damage_notify(
         .find(|(_, thumbnail)| thumbnail.damage() == event.damage)
         .map(|(source_window, _)| *source_window)
     {
-        let thumbnail = ctx.eve_clients.get_mut(&source_window).expect("damage lookup");
+        let thumbnail = ctx
+            .eve_clients
+            .get_mut(&source_window)
+            .expect("damage lookup");
+        // Reset first so source changes during capture schedule a follow-up frame.
+        ctx.app_ctx
+            .conn
+            .damage_subtract(event.damage, 0u32, 0u32)
+            .context(format!(
+                "Failed to subtract damage region before update (damage={})",
+                event.damage
+            ))?;
+
         if let Err(error) = thumbnail.update(ctx.display_config, ctx.font_renderer) {
             if is_stale_x11_window_error(&error) {
                 let character = ctx
@@ -108,13 +120,6 @@ pub fn handle_damage_notify(
             ));
         }
 
-        ctx.app_ctx
-            .conn
-            .damage_subtract(event.damage, 0u32, 0u32)
-            .context(format!(
-                "Failed to subtract damage region (damage={})",
-                event.damage
-            ))?;
         ctx.app_ctx
             .conn
             .flush()
